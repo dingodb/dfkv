@@ -15,6 +15,11 @@
   and dma-buf registrations fail, the engine registers the host mapping that
   the Kunlun runtime reports (`cudaPointerGetAttributes().hostPointer`) with
   `ibv_reg_mr_iova2`, keeping the device address as the IOVA.
+
+- The vLLM connector no longer keeps idle device clients alive through
+  statistics callbacks. Shutdown waits for in-flight client and peer
+  snapshots before releasing the native handle, even after a stop timeout.
+
 - HiCache releases idle renewal and statistics workers when the connector
   is collected. After draining foreground requests, callers can also use
   `close()` to wait for background I/O before freeing the native client.
