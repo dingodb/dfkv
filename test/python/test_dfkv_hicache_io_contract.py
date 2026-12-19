@@ -1208,7 +1208,7 @@ class BackgroundLifetime(unittest.TestCase):
             st = dfkv_hicache.DfkvHiCache(cfg)
         peer_thread = st._peer_lat_poller._thread
         self.assertIsNotNone(peer_thread)
-        self.assertIs(metrics._peer_poller, st._peer_lat_poller)
+        self.assertIn(st._peer_lat_poller, metrics._peer_pollers)
         ref = weakref.ref(st)
         del st
         gc.collect()

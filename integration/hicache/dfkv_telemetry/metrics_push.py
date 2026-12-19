@@ -47,6 +47,7 @@ import sys
 import threading
 import time
 import warnings
+import weakref
 from urllib.parse import urlsplit
 from typing import Any, Optional
 
@@ -1009,19 +1010,22 @@ class PeerLatencyPoller(SnapshotPoller):
             raise
 
 
-_peer_poller = None
+# Peer-latency pollers feeding the active recorder, one per connector. Each
+# connector stops its own; the last release() (or shutdown) stops any still
+# running together with the recorder they feed.
+_peer_pollers: "weakref.WeakSet[PeerLatencyPoller]" = weakref.WeakSet()
 
 
 def start_peer_latency_poller(get_text, interval_s=10.0):
     """Start the per-peer latency poller bound to the active recorder. No-op when
     metrics are disabled. ``get_text()`` returns the C client snapshot text (e.g.
     via dfkv_stats_snapshot). Returns the poller (or None)."""
-    global _peer_poller
     if not _recorder.enabled:
         return None
     poller = PeerLatencyPoller(get_text, _recorder, interval_s)
-    _peer_poller = poller
-    # Another connector can replace the global during the first snapshot.
+    with _cfg_lock:
+        _peer_pollers.add(poller)
+    # Another connector can start its own poller during the first snapshot.
     # Each caller must stop the reader that borrows its own handle.
     poller.start()
     return poller
@@ -1035,49 +1039,49 @@ def snapshot() -> dict:
     return _recorder.snapshot()
 
 
-def _stop_state(recorder, poller, *, flush=True) -> None:
-    if poller is not None:
+def _stop_state(recorder, pollers, *, flush=True) -> None:
+    for poller in pollers:
         poller.stop()
     recorder.shutdown(flush=flush)
 
 def release() -> None:
     """Release one connector's telemetry lifecycle reference."""
-    global _recorder, _configured, _users, _peer_poller
+    global _recorder, _configured, _users
     with _cfg_lock:
         if _users <= 0:
             return
         _users -= 1
         if _users:
             return
-        recorder, poller = _recorder, _peer_poller
+        recorder, pollers = _recorder, list(_peer_pollers)
         _recorder = _NoopRecorder()
-        _peer_poller = None
+        _peer_pollers.clear()
         _configured = False
-    _stop_state(recorder, poller)
+    _stop_state(recorder, pollers)
 
 
 def shutdown() -> None:
     """Force process-wide shutdown (the atexit path)."""
-    global _recorder, _configured, _users, _peer_poller
+    global _recorder, _configured, _users
     with _cfg_lock:
-        recorder, poller = _recorder, _peer_poller
+        recorder, pollers = _recorder, list(_peer_pollers)
         _recorder = _NoopRecorder()
-        _peer_poller = None
+        _peer_pollers.clear()
         _configured = False
         _users = 0
-    _stop_state(recorder, poller)
+    _stop_state(recorder, pollers)
 
 
 def _reset_for_test() -> None:
     """Test seam: reset without a network final-export side effect."""
-    global _recorder, _configured, _users, _peer_poller
+    global _recorder, _configured, _users
     with _cfg_lock:
-        recorder, poller = _recorder, _peer_poller
+        recorder, pollers = _recorder, list(_peer_pollers)
         _recorder = _NoopRecorder()
-        _peer_poller = None
+        _peer_pollers.clear()
         _configured = False
         _users = 0
     try:
-        _stop_state(recorder, poller, flush=False)
+        _stop_state(recorder, pollers, flush=False)
     except Exception:
         pass
