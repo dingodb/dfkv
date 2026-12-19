@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- HiCache: `pp_share_boundaries` now covers hybrid linear-attention models
+  such as Kimi-K3.1. Pools with different PP and TP shapes (PP4·TP4,
+  PP8·TP2, Prefill CP2) share KV, indexer and Mamba/KDA objects: Mamba
+  state is split by the canonical head-group width `pp_share_mamba_hg`
+  (required), through a bounded pre-registered bounce buffer when a rank
+  holds several groups. Hybrid pools add `mamba_ssm_dtype` to the key
+  namespace, so enabling this starts with a cold cache; keys of other
+  deployments are unchanged. Prefill CP is supported only with SGLang's
+  CP-TP group sharing.
+
 - Peer transfer (fix): an engine with several local rails could stall a
   lane: RDMA completions were matched to their QP by QP number, which is
   unique per device only, so when two QPs of a lane on different devices

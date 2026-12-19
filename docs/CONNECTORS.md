@@ -339,7 +339,7 @@ MHA 草稿）写 `tp(份数, 序号)`：份数必须写，否则 TP4 与 TP8 的
 共享 tenant 的这类部署须用相同的 PP 层划分（`SGLANG_PP_LAYER_PARTITION`）。
 其他模型若在 `pp_rank > 0` 的 stage 上主池报 `start_layer=0`（层号同样是 stage 内的，
 如 SWA 混合模型的子池），插件拒绝生成会跨 stage 碰撞的 key：SGLang 调用 `on_host_pools_registered()` 时启动即报错，没有这个 hook 的 SGLang 在首次建 key 时报错；
-`pp_share_boundaries` 遇到混合线性注意力模型同样拒绝启动。DP 不进任何 key。LMCache 仍用下述 v2
+`pp_share_boundaries` 用于混合线性注意力模型时须能取得全注意力层号（见下文跨 PP 规模共享），取不到即拒绝启动。DP 不进任何 key。LMCache 仍用下述 v2
 对象 key：
 
 ```
@@ -652,10 +652,26 @@ stage 层区间存放，PP 规模不同（PP1/PP2/PP4）的实例层区间不同
 - 同一 `model_revision` 的实例用同一列表；列表不同只会 miss，不会读错。
 - 限制，不满足即启动报错：`--hicache-mem-layout page_first_direct`（`page_first`
   一页内按 token 交错，切不出整层）；只支持每页一个对象的池（MLA 主 KV、DSA
-  indexer 等副本池；MHA K/V、Mamba/KDA 状态池不支持）；不支持 L2-bypass；不支持逐页
-  拷贝的 `set`/`get`。融合在主池末尾的 MTP 草稿层归模型最后一段；DSA indexer 只含
+  indexer 等副本池）和下述混合模型的 Mamba/KDA 状态池，MHA K/V 不支持；不支持
+  L2-bypass；不支持逐页拷贝的 `set`/`get`。融合在主池末尾的 MTP 草稿层归模型最后一段；DSA indexer 只含
   full 层，每段至少要有一层。
 - 代价：每页对象数等于本进程的段数，存在性探测与读写的对象数相应增加，单个对象更小。
+- 混合线性注意力模型（KDA/Mamba，如 Kimi-K3.1）：全注意力层号取自模型 `config.json`
+  的 `linear_attn_config.full_attn_layers`（extra_config 给 `model_path`，或直接写
+  `pp_share_full_attn_layers`，0 起的全局层号），本 stage 的绝对层区间按
+  `SGLANG_PP_LAYER_PARTITION` 计算。主 KV 与 indexer 按段内全注意力层切分；Mamba/KDA
+  状态池按段内 KDA 层切分，再按 `pp_share_mamba_hg`（必填，规范头组宽度，Kimi-K3.1
+  为 24）拆成头组对象，所以 TP 不同的实例也共享。本 rank 头数等于头组宽度时原地切分；
+  大于时经一块预分配、预注册的中转缓冲拷贝（每 rank 不超过 128 MiB，不随负载增长），
+  30 s 内取不到中转缓冲的那批 Mamba 页按失败返回。
+- 混合模型的命名空间额外包含 extra_config 的 `mamba_ssm_dtype`，布局指纹包含
+  `kv_cache_dtype`、`page_size` 与头组宽度；共享 tenant 的实例须配置一致。启用后与
+  启用前的对象互不可读，缓存冷启动一次；非混合模型，以及既未配置
+  `pp_share_boundaries` 也未写 `mamba_ssm_dtype` 的混合模型部署，key 不变。
+- Prefill CP（`pcp_size>1`、`prefill_cp_storage_layout=replicated`）只支持 SGLang 的
+  CP-TP 组共享（`enable_cp_tp_group_sharing`：CP 组即 TP 组，各 rank 的头组互不重叠，
+  都写）。SGLang 未报告该值时可在 extra_config 写 `cp_tp_group_sharing`；与 SGLang
+  报告值矛盾、或不是组共享，启动报错。
 
 #### 多模型/多租户配置（对应 §5 四维度）
 

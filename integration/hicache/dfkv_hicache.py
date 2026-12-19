@@ -157,14 +157,413 @@ def _pp_share_edges(value) -> Optional[tuple]:
 # share keys; so a key that is not one of them but nearly is fails startup.
 _IDENTITY_KEYS = ("model_revision", "tenant_id", "kv_cache_dtype",
                   "prefill_cp_storage_layout", "bind_runtime_layout",
-                  "pp_share_boundaries")
+                  "pp_share_boundaries", "pp_share_mamba_hg",
+                  "pp_share_full_attn_layers", "mamba_ssm_dtype",
+                  "cp_tp_group_sharing")
 # extra_config keys read as integers.
 _INTEGER_KEYS = ("page_size", "layer_num", "dtype_tag", "head_num", "head_dim",
-                 "dp_size", "mds_poll_ms", "batch_concurrency", "rdma_depth")
+                 "dp_size", "mds_poll_ms", "batch_concurrency", "rdma_depth",
+                 "pp_share_mamba_hg")
+
+
+def _pp_share_mamba_hg_value(value) -> Optional[int]:
+    """Canonical KDA/Mamba head-group width (e.g. 24 or 12) for cross-TP share."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(
+            f"pp_share_mamba_hg must be a positive integer, got {value!r}")
+    return int(value)
+
+
+def _pp_share_full_layers_value(value, total_layers: int) -> Optional[tuple]:
+    """Optional explicit 0-indexed global full-attention layer ids."""
+    if value is None:
+        return None
+    if not isinstance(value, (list, tuple)) or not value:
+        raise ValueError(
+            f"pp_share_full_attn_layers must be a non-empty list of ints, got {value!r}")
+    ids = []
+    for item in value:
+        if isinstance(item, bool) or not isinstance(item, int):
+            raise ValueError(
+                f"pp_share_full_attn_layers holds integer layer ids, got {value!r}")
+        if item < 0 or item >= total_layers:
+            raise ValueError(
+                f"pp_share_full_attn_layers entry {item} out of [0, {total_layers})")
+        ids.append(item)
+    if len(set(ids)) != len(ids):
+        raise ValueError(
+            f"pp_share_full_attn_layers must not contain duplicates: {value!r}")
+    return tuple(sorted(ids))
+
+
+def _resolve_pp_stage_range(num_hidden_layers: int, pp_rank: int, pp_size: int) -> tuple[int, int]:
+    """Absolute [begin, end) layer range for this PP stage, consuming
+    SGLANG_PP_LAYER_PARTITION identically to sglang.srt.distributed.utils.get_pp_indices."""
+    if pp_size <= 1:
+        return 0, int(num_hidden_layers)
+    try:
+        from sglang.srt.distributed.utils import get_pp_indices
+        begin, end = get_pp_indices(int(num_hidden_layers), int(pp_rank), int(pp_size))
+        return int(begin), int(end)
+    except ImportError:
+        pass
+    part_str = os.getenv("SGLANG_PP_LAYER_PARTITION", None)
+    if part_str is not None:
+        parts = [int(x.strip()) for x in part_str.split(",")]
+        if len(parts) != pp_size:
+            raise ValueError(
+                f"SGLANG_PP_LAYER_PARTITION has {len(parts)} entries != pp_size={pp_size}")
+        if sum(parts) != num_hidden_layers:
+            raise ValueError(
+                f"SGLANG_PP_LAYER_PARTITION sums to {sum(parts)} != num_hidden_layers={num_hidden_layers}")
+        begin = sum(parts[:pp_rank])
+        return begin, begin + parts[pp_rank]
+    base = num_hidden_layers // pp_size
+    rem = num_hidden_layers % pp_size
+    if pp_rank >= pp_size - rem:
+        without = pp_size - rem
+        begin = pp_rank * (base + 1) - without
+        return begin, begin + base + 1
+    begin = pp_rank * base
+    return begin, begin + base
+
+
+def _discover_hybrid_full_attn_layers(cfg: dict, num_hidden_layers: int) -> Optional[tuple]:
+    """Discover 0-indexed global full-attention layer ids for hybrid linear-attention
+    models (e.g. Kimi-K3.1) without requiring SGLang engine edits."""
+    explicit = _pp_share_full_layers_value(
+        cfg.get("pp_share_full_attn_layers"), num_hidden_layers)
+    if explicit is not None:
+        return explicit
+    model_path = cfg.get("model_path")
+    if not model_path:
+        try:
+            from sglang.srt.runtime_context import get_model
+            model_path = getattr(get_model(), "model_path", None)
+        except Exception:
+            model_path = None
+    if not model_path:
+        return None
+    config_path = os.path.join(str(model_path), "config.json")
+    if not os.path.isfile(config_path):
+        return None
+    import json as _json
+    with open(config_path, "r", encoding="utf-8") as fh:
+        data = _json.load(fh)
+    text_cfg = data.get("text_config", data) if isinstance(data, dict) else {}
+    lin_cfg = text_cfg.get("linear_attn_config") if isinstance(text_cfg, dict) else None
+    if not isinstance(lin_cfg, dict):
+        return None
+    raw_full = lin_cfg.get("full_attn_layers")
+    if not raw_full:
+        return None
+    cfg_layers = text_cfg.get("num_hidden_layers")
+    if cfg_layers is not None and int(cfg_layers) != int(num_hidden_layers):
+        raise RuntimeError(
+            f"pp_share_boundaries ends at {num_hidden_layers}, but "
+            f"{config_path} states num_hidden_layers={cfg_layers}")
+    # Kimi config.json stores 1-indexed layer numbers in full_attn_layers / kda_layers.
+    full_ids = tuple(sorted(int(x) - 1 for x in raw_full))
+    if any(l < 0 or l >= num_hidden_layers for l in full_ids):
+        raise RuntimeError(
+            f"invalid full_attn_layers in {config_path}: {raw_full!r}")
+    raw_kda = lin_cfg.get("kda_layers")
+    if raw_kda:
+        kda_ids = tuple(sorted(int(x) - 1 for x in raw_kda))
+        if set(full_ids) & set(kda_ids) or len(full_ids) + len(kda_ids) != num_hidden_layers:
+            raise RuntimeError(
+                f"{config_path} full_attn_layers ({len(full_ids)}) and "
+                f"kda_layers ({len(kda_ids)}) do not partition {num_hidden_layers} layers")
+    return full_ids
+
+
+def _normalize_dtype_token(value) -> str:
+    s = str(value or "").strip().lower()
+    if s.startswith("torch."):
+        s = s[6:]
+    aliases = {"bf16": "bfloat16", "fp16": "float16", "fp32": "float32"}
+    return aliases.get(s, s)
+
+
+def _detect_hybrid_from_model_config(cfg: dict) -> bool:
+    """Best-effort hybrid-SSM detection before _key_namespace is finalized."""
+    if cfg.get("pp_share_full_attn_layers") is not None:
+        return True
+    model_path = cfg.get("model_path")
+    if not model_path:
+        try:
+            from sglang.srt.runtime_context import get_model
+            model_path = getattr(get_model(), "model_path", None)
+        except Exception:
+            model_path = None
+    if not model_path:
+        return False
+    config_path = os.path.join(str(model_path), "config.json")
+    if not os.path.isfile(config_path):
+        return False
+    try:
+        import json as _json
+        with open(config_path, "r", encoding="utf-8") as fh:
+            data = _json.load(fh)
+        text_cfg = data.get("text_config", data) if isinstance(data, dict) else {}
+        if not isinstance(text_cfg, dict):
+            return False
+        lin_cfg = text_cfg.get("linear_attn_config")
+        if isinstance(lin_cfg, dict) and bool(lin_cfg.get("full_attn_layers")):
+            return True
+        layer_types = text_cfg.get("layer_types")
+        if isinstance(layer_types, (list, tuple)) and any(
+            isinstance(t, str) and any(k in t.lower() for k in ("linear", "mamba", "kda"))
+            for t in layer_types
+        ):
+            return True
+        return bool(text_cfg.get("mamba_d_state") or text_cfg.get("linear_num_key_heads"))
+    except Exception as exc:
+        _log.warning("dfkv: cannot read %s to detect a hybrid model, "
+                     "treating it as non-hybrid: %s", config_path, exc)
+        return False
+
+
+def _resolve_cp_tp_group_sharing(declared, parallel) -> Optional[bool]:
+    """Whether Prefill-CP shares the TP group, or None when unknown.
+
+    SGLang's resolved value is authoritative. extra_config may state it for
+    a build that does not report it, and must agree when both do.
+    """
+    declared = None if declared is None else _truthy(declared)
+    reported = (
+        bool(parallel.enable_cp_tp_group_sharing)
+        if parallel is not None and hasattr(parallel, "enable_cp_tp_group_sharing")
+        else None
+    )
+    if declared is not None and reported is not None and declared != reported:
+        raise RuntimeError(
+            f"extra_config cp_tp_group_sharing={declared} contradicts "
+            f"SGLang enable_cp_tp_group_sharing={reported}")
+    return reported if reported is not None else declared
+
+
+# Registered bounce slabs of pools given up before dfkv_close (see abandon()).
+_ABANDONED_BOUNCE_SLABS: list = []
+
+# Longest a head-split Mamba transfer waits for a free bounce slab. Holders
+# release it after native I/O, which has its own 10 s timeouts per call.
+_MAMBA_BOUNCE_LEASE_TIMEOUT_S = 30.0
+
+
+class _MambaBouncePool:
+    """Strictly bounded, pre-allocated (optionally pinned + RDMA-registered)
+    CPU byte slab pool for head-split Mamba cross-TP transfers (e.g. PP8·TP2 -> H_g=24).
+
+    Guarantees:
+    - Fixed total memory ceiling (NEVER allocates new slabs on the I/O path,
+      zero orphaned buffers).
+    - Strict RDMA registration: failure raises RuntimeError at initialization
+      (never silently swallowed).
+    - Backpressure wait via threading.Condition when all slabs are in flight.
+    - libdfkv cannot deregister memory: a registered slab must outlive the
+      native handle. release_buffers() runs only after dfkv_close; a pool
+      given up while the handle is open is abandon()ed, its slabs kept.
+    - Never instantiated on zero-copy topologies where local_heads == H_g.
+    """
+
+    DEFAULT_MAX_TOTAL_BYTES = 128 * 1024 * 1024  # 128 MiB hard cap per rank
+
+    def __init__(
+        self,
+        per_ckpt_bytes: int,
+        *,
+        slots: int = 4,
+        max_ckpts_per_slab: int = 4,
+        max_total_bytes: Optional[int] = None,
+        register_fn=None,
+    ):
+        self._per_ckpt_bytes = max(64, (int(per_ckpt_bytes) + 63) & ~63)
+        slots = max(1, int(slots))
+        max_ckpts_per_slab = max(1, int(max_ckpts_per_slab))
+        budget = max(
+            self._per_ckpt_bytes,
+            int(max_total_bytes if max_total_bytes is not None else self.DEFAULT_MAX_TOTAL_BYTES),
+        )
+        slots = max(1, min(slots, budget // self._per_ckpt_bytes))
+        ckpts_per_slab = max(
+            1, min(max_ckpts_per_slab, budget // (slots * self._per_ckpt_bytes))
+        )
+        self._max_keys_per_slab = ckpts_per_slab
+        self._slot_bytes = ckpts_per_slab * self._per_ckpt_bytes
+        self._slots = slots
+        self._max_total_bytes = self._slot_bytes * slots
+        self._register_fn = register_fn
+        self._cond = threading.Condition(threading.Lock())
+        self._free: collections.deque = collections.deque()
+        self._all_slabs: list = []
+        self._registered_regions: list[tuple[int, int]] = []
+        self._in_use = 0
+        self._peak_in_use = 0
+        self._lease_count = 0
+        self._wait_count = 0
+        self._closed = False
+        try:
+            for _ in range(slots):
+                self._free.append(self._alloc_slab(self._slot_bytes))
+        except Exception:
+            self.abandon()
+            raise
+
+    @property
+    def slot_bytes(self) -> int:
+        return self._slot_bytes
+
+    @property
+    def max_keys_per_slab(self) -> int:
+        return self._max_keys_per_slab
+
+    @property
+    def total_bytes(self) -> int:
+        return sum(int(buf.numel()) for buf in self._all_slabs)
+
+    @property
+    def num_slabs(self) -> int:
+        return len(self._all_slabs)
+
+    @property
+    def active_mrs(self) -> int:
+        return len(self._registered_regions)
+
+    @property
+    def stats(self) -> dict:
+        with self._cond:
+            return {
+                "slots": self._slots,
+                "slot_bytes": self._slot_bytes,
+                "total_bytes": sum(int(buf.numel()) for buf in self._all_slabs),
+                "max_total_bytes": self._max_total_bytes,
+                "active_mrs": len(self._registered_regions),
+                "in_use": self._in_use,
+                "peak_in_use": self._peak_in_use,
+                "lease_count": self._lease_count,
+                "wait_count": self._wait_count,
+                "closed": self._closed,
+            }
+
+    def _alloc_slab(self, nbytes: int):
+        import torch
+        pin = False
+        try:
+            pin = bool(torch.cuda.is_available())
+        except Exception:
+            pin = False
+        buf = torch.empty((nbytes,), dtype=torch.uint8, pin_memory=pin)
+        if self._register_fn is not None:
+            base = int(buf.data_ptr())
+            size = int(buf.numel())
+            ok = self._register_fn(base, size)
+            if not ok:
+                raise RuntimeError(
+                    f"RDMA memory registration failed for _MambaBouncePool "
+                    f"slab base={base:#x} size={size}"
+                )
+            self._registered_regions.append((base, size))
+        self._all_slabs.append(buf)
+        return buf
+
+    @contextlib.contextmanager
+    def lease(self, need_bytes: int, timeout: Optional[float] = None):
+        need = max(1, int(need_bytes))
+        if need > self._slot_bytes:
+            raise ValueError(
+                f"_MambaBouncePool lease need_bytes={need} exceeds fixed "
+                f"slab capacity {self._slot_bytes} (chunk caller batch first)"
+            )
+        deadline = (time.monotonic() + timeout) if timeout is not None else None
+        with self._cond:
+            waited = False
+            while not self._free and not self._closed:
+                if not waited:
+                    self._wait_count += 1
+                    waited = True
+                if deadline is not None:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        raise TimeoutError(
+                            f"_MambaBouncePool exhausted ({self._slots} slabs busy) "
+                            f"after {timeout}s"
+                        )
+                    self._cond.wait(timeout=rem)
+                else:
+                    self._cond.wait()
+            if self._closed:
+                raise RuntimeError("_MambaBouncePool is closed")
+            buf = self._free.popleft()
+            self._in_use += 1
+            self._lease_count += 1
+            if self._in_use > self._peak_in_use:
+                self._peak_in_use = self._in_use
+        try:
+            yield buf
+        finally:
+            with self._cond:
+                self._in_use -= 1
+                if not self._closed:
+                    self._free.append(buf)
+                self._cond.notify_all()
+
+    def close(self, *, wait_in_use: bool = True, timeout: float = 5.0) -> None:
+        """Stop issuing new leases. The slabs stay alive (and registered)
+        until release_buffers(), which runs after dfkv_close."""
+        with self._cond:
+            self._closed = True
+            self._cond.notify_all()
+            if wait_in_use and self._in_use > 0:
+                deadline = time.monotonic() + max(0.0, float(timeout))
+                while self._in_use > 0:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        break
+                    self._cond.wait(timeout=rem)
+
+    def release_buffers(self) -> None:
+        """Drop all backing slab references. Only after dfkv_close."""
+        with self._cond:
+            self._closed = True
+            self._free.clear()
+            self._all_slabs.clear()
+            self._registered_regions.clear()
+            self._cond.notify_all()
+
+    def abandon(self) -> None:
+        """Give up the pool while the native handle stays open. Registered
+        slabs cannot be deregistered, and freeing one would leave libdfkv a
+        memory region over memory that may be reused, so they are kept for
+        the life of the process. Happens only when registration fails."""
+        with self._cond:
+            self._closed = True
+            if self._registered_regions:
+                _ABANDONED_BOUNCE_SLABS.extend(self._all_slabs)
+            self._free.clear()
+            self._all_slabs.clear()
+            self._registered_regions.clear()
+            self._cond.notify_all()
+
+
+_REMOVED_PP_SHARE_KEYS = (
+    "pp_share_mamba_tp_size",
+    "pp_share_mamba_tp_rank",
+    "pp_share_write_only",
+    "pp_share_mamba_write_skip",
+)
 
 
 def _validate_extra_config(cfg: dict) -> None:
-    """Refuse a misspelt identity key and a non-integer integer key."""
+    """Refuse removed/unsupported keys, misspelt identity keys, and non-integer integer keys."""
+    for removed in _REMOVED_PP_SHARE_KEYS:
+        if removed in cfg:
+            raise ValueError(
+                f"extra_config key {removed!r} is unsupported and was removed "
+                "(unverified Decode write-back / Mamba TP override)"
+            )
     validate_extra_config(
         cfg, identity_keys=_IDENTITY_KEYS, integer_keys=_INTEGER_KEYS,
         hints={"dtype_tag": " (a dtype name goes in kv_cache_dtype)"})
@@ -956,6 +1355,15 @@ class DfkvHiCache(HiCacheStorage):
             if _truthy(cfg.get("rail_affinity"))
             else None
         )
+        self._pp_share_mamba_hg = _pp_share_mamba_hg_value(
+            cfg.get("pp_share_mamba_hg"))
+        # Determine whether Prefill-CP shares the TP group (Kimi-K3.1 CP2:
+        # enable_cp_tp_group_sharing=True -> tp_size == pcp_size and
+        # tp_rank == pcp_rank, so each CP rank owns disjoint KDA/Mamba head
+        # groups and writes its own heads with 0 overlap; False/None fail
+        # closed under replicated Prefill-CP hybrid pp_share).
+        self._cp_tp_group_sharing = _resolve_cp_tp_group_sharing(
+            cfg.get("cp_tp_group_sharing"), parallel)
         # The connector enforces one physical writer for replicated Prefill-CP
         # even when an SGLang build invokes every CP rank's backend. This keeps
         # shared-key identity from turning into eight duplicate PUT streams.
@@ -985,11 +1393,46 @@ class DfkvHiCache(HiCacheStorage):
         self.pp_size = int(getattr(storage_config, "pp_size", 1))
         self.enable_pp = self.pp_size > 1
         self._pp_share = _pp_share_edges(cfg.get("pp_share_boundaries"))
+        self._pp_share_hybrid = False
+        self._pp_share_full_attn_ids = None
+        self._pp_share_kda_ids = None
+        self._pp_share_mamba_meta = {}
+        self._mamba_bounce_pools = {}
         if self._pp_share and self._device_direct_requested:
             raise RuntimeError(
                 "pp_share_boundaries splits host pages by layer; the "
                 "device-direct path (SGLANG_HICACHE_L2_BYPASS) is not "
                 "supported with it")
+        if self._pp_share:
+            _full_ids = _discover_hybrid_full_attn_layers(cfg, self._pp_share[-1])
+            if _full_ids is not None:
+                self._pp_share_hybrid = True
+                self._pp_share_full_attn_ids = _full_ids
+                _full_set = set(_full_ids)
+                self._pp_share_kda_ids = tuple(
+                    l for l in range(self._pp_share[-1]) if l not in _full_set)
+                if self._pp_share_mamba_hg is None:
+                    raise ValueError(
+                        "pp_share_boundaries on a hybrid linear-attention model "
+                        "requires explicit pp_share_mamba_hg (e.g. 24 for Kimi-K3.1)"
+                    )
+                stage_begin, stage_end = _resolve_pp_stage_range(
+                    self._pp_share[-1], self.pp_rank, self.pp_size)
+                if stage_begin not in self._pp_share or stage_end not in self._pp_share:
+                    raise RuntimeError(
+                        f"pp_share_boundaries {list(self._pp_share)}: hybrid PP stage "
+                        f"{self.pp_rank}/{self.pp_size} holds layers "
+                        f"[{stage_begin}, {stage_end}), whose ends are not both edges")
+                self._pp_layers = (stage_begin, stage_end)
+            elif self._pp_share_mamba_hg is not None:
+                raise RuntimeError(
+                    "pp_share_mamba_hg was set, but hybrid full_attn_layers could not "
+                    "be discovered; pass pp_share_full_attn_layers or model_path")
+        self._is_hybrid_model = (
+            self._pp_share_hybrid
+            or bool(getattr(storage_config, "is_hybrid_ssm", False))
+            or _detect_hybrid_from_model_config(cfg)
+        )
         # One-shot guard for the logical-anchor notice (V4/DSA models whose
         # primary "kv" pool holds no host buffer — see _note_logical_anchor_once).
         self._anchor_notice_printed = False
@@ -1156,6 +1599,26 @@ class DfkvHiCache(HiCacheStorage):
             # an object key carries the share of a page it holds (_shard).
             # Model geometry (layers, heads) follows from the revision and is
             # checked against the registered pools instead of keyed.
+            _ns_layout_fields = {
+                "page_size": _page_size,
+                "dtype": _dtype,
+                "key_schema": KEY_SCHEMA_V3,
+            }
+            # Include mamba_ssm_dtype ONLY for hybrid models (with Mamba/KDA
+            # layers) so pure-KV / non-hybrid models upgrade 2.52.3 -> 2.53.0
+            # with zero L3 cold-cache impact.
+            if self._is_hybrid_model and cfg.get("mamba_ssm_dtype") is not None:
+                _ns_layout_fields["mamba_ssm_dtype"] = _normalize_dtype_token(
+                    cfg["mamba_ssm_dtype"])
+            elif cfg.get("mamba_ssm_dtype") is not None:
+                # Pools that disagree on this would not share any key.
+                _log.warning(
+                    "dfkv: mamba_ssm_dtype=%r is ignored: the model was not "
+                    "detected as hybrid (set model_path or "
+                    "pp_share_full_attn_layers)", cfg["mamba_ssm_dtype"])
+            _log.info("dfkv: key namespace hybrid=%s mamba_ssm_dtype=%s",
+                      self._is_hybrid_model,
+                      _ns_layout_fields.get("mamba_ssm_dtype"))
             self._key_namespace = canonical_namespace(
                 self.model_identity,
                 SGLANG_HICACHE_V3,
@@ -1163,11 +1626,7 @@ class DfkvHiCache(HiCacheStorage):
                 model_revision=_revision,
                 dtype=_dtype,
                 block_tokens=max(1, _page_size),
-                layout_fields={
-                    "page_size": _page_size,
-                    "dtype": _dtype,
-                    "key_schema": KEY_SCHEMA_V3,
-                },
+                layout_fields=_ns_layout_fields,
             )
             group = cfg.get("mds_group", "default")
             poll_ms = int(cfg.get("mds_poll_ms", 3000))
@@ -1325,11 +1784,28 @@ class DfkvHiCache(HiCacheStorage):
             if self._replay_trace:
                 self._replay_trace.close()
                 self._replay_trace = None
+        # Bounce slabs are RDMA-registered and libdfkv cannot deregister
+        # them: stop leasing before dfkv_close and free them only after it,
+        # so no memory region outlives its host memory.
+        bounce_pools = list(getattr(self, "_mamba_bounce_pools", {}).items())
+        for _name, bp in bounce_pools:
+            with contextlib.suppress(Exception):
+                bp.close(wait_in_use=True)
         try:
             handle, self._h = getattr(self, "_h", None), None
             if handle:
                 self._lib.dfkv_close(handle)
         finally:
+            for name, bp in bounce_pools:
+                with contextlib.suppress(Exception):
+                    st = bp.stats
+                    bp.release_buffers()
+                    _log.info(
+                        "dfkv: _MambaBouncePool closed pool=%s leases=%d "
+                        "waits=%d peak_in_use=%d/%d total_bytes=%d",
+                        name, st["lease_count"], st["wait_count"],
+                        st["peak_in_use"], st["slots"], st["total_bytes"])
+            getattr(self, "_mamba_bounce_pools", {}).clear()
             with contextlib.suppress(Exception):
                 if getattr(self, "_telemetry_acquired", False):
                     self._telemetry_acquired = False
@@ -1556,6 +2032,77 @@ class DfkvHiCache(HiCacheStorage):
                 f"(logical page {logical} under decode CP), extra_config "
                 f"page_size is {declared}; set it to the SGLang --page-size")
 
+    def _pp_share_layout_extra(self, name: str, pool) -> tuple:
+        """Extra layout-fingerprint facts under hybrid pp_share_boundaries so
+        kv_cache_dtype, mamba_ssm_dtype, head-group width, and page_size can
+        never silently collide across heterogeneous pools."""
+        if not getattr(self, "_pp_share_hybrid", False):
+            return ()
+        cfg = getattr(self, "cfg", None) or {}
+        page_size = str(int(cfg.get("page_size", getattr(pool, "page_size", 64))))
+        if hasattr(pool, "conv_state_elem_sizes"):
+            t_dtype = _normalize_dtype_token(getattr(pool, "temporal_dtype", ""))
+            c_dtype = _normalize_dtype_token(getattr(pool, "conv_dtype", ""))
+            declared_ssm = cfg.get("mamba_ssm_dtype")
+            if declared_ssm is not None and t_dtype and _normalize_dtype_token(declared_ssm) != t_dtype:
+                raise RuntimeError(
+                    f"mamba_ssm_dtype mismatch: extra_config declares {declared_ssm!r}, "
+                    f"but pool {name!r} has temporal_dtype={getattr(pool, 'temporal_dtype', None)!r}")
+            return (
+                ("temporal_dtype", t_dtype),
+                ("conv_dtype", c_dtype),
+                ("mamba_hg", str(int(self._pp_share_mamba_hg))),
+                ("page_size", page_size),
+            )
+        kv_dtype = _normalize_dtype_token(
+            cfg.get("kv_cache_dtype", cfg.get("dtype_tag", getattr(pool, "dtype", ""))))
+        return (
+            ("kv_cache_dtype", kv_dtype),
+            ("page_size", page_size),
+        )
+
+    def _pp_share_post_split_sizes(self, name: str, raw_sizes) -> list[int]:
+        """Compute per-object byte sizes AFTER pp_share segmentation (and
+        optional Mamba head-group split) for RDMA MAX_BLOCK_BYTES validation."""
+        units = getattr(self, "_pp_share_units", {}).get(name)
+        if units is None:
+            return [int(s) for s in raw_sizes]
+        layers, slices = units
+        mamba_meta = getattr(self, "_pp_share_mamba_meta", {}).get(name)
+        hg_div = int(mamba_meta["groups_per_rank"]) if mamba_meta else 1
+        out = []
+        for s in raw_sizes:
+            size = int(s)
+            if layers > 0 and size % layers == 0:
+                stride = size // layers
+                for _, count in slices:
+                    seg_size = count * stride
+                    if hg_div > 1 and seg_size % hg_div == 0:
+                        seg_size //= hg_div
+                    out.append(seg_size)
+            else:
+                out.append(size)
+        return out
+
+    def _warn_rdma_min_block_bytes(self, name: str, seg_sizes: list[int]) -> None:
+        if not getattr(self, "_pp_share", None):
+            return
+        if getattr(self, "transport_mode", None) != "rdma" or not seg_sizes:
+            return
+        if name not in ("kv", "__default__", "mamba"):
+            return
+        try:
+            min_block = int(os.environ.get("DFKV_RDMA_CONNECTION_MIN_BLOCK_BYTES", "262144"))
+        except ValueError:
+            return
+        smallest = min(seg_sizes)
+        if smallest < min_block:
+            _log.warning(
+                "dfkv: pp_share_boundaries pool=%r segmented object size %d B < "
+                "DFKV_RDMA_CONNECTION_MIN_BLOCK_BYTES=%d B; set "
+                "DFKV_RDMA_CONNECTION_MIN_BLOCK_BYTES=65536 to keep RDMA zero-copy active",
+                name, smallest, min_block)
+
     def register_mem_pool_host(self, mem_pool_host):
         # SGLang registers the hybrid stack's anchor pool here
         # (storage_host_pool = mem_pool_host.anchor_entry.host_pool) and then
@@ -1574,7 +2121,8 @@ class DfkvHiCache(HiCacheStorage):
         self._check_pool_dcp(mem_pool_host, "HiCache primary host pool")
         self._check_pool_page_size(mem_pool_host)
         self._note_stage_layers(mem_pool_host)
-        self._note_pool_layout("kv", mem_pool_host)
+        self._note_pool_layout(
+            "kv", mem_pool_host, extra=self._pp_share_layout_extra("kv", mem_pool_host))
         if getattr(self, "_pp_share", None):
             if not self.is_mla:
                 raise RuntimeError(
@@ -1586,8 +2134,10 @@ class DfkvHiCache(HiCacheStorage):
                 _l3_page_span(mem_pool_host), dtype=torch.int64)
             meta = mem_pool_host.get_page_buffer_meta(indices)
             if not _meta_has_no_layout(meta):
+                check_sizes = self._pp_share_post_split_sizes("kv", meta[1])
                 self._validate_pool_object_sizes(
-                    meta[1], context="HiCache primary host pool")
+                    check_sizes, context="HiCache primary host pool")
+                self._warn_rdma_min_block_bytes("kv", check_sizes)
         self.mem_pool_host = mem_pool_host
         with access_log("register_mem_pool_host",
                         lambda: f"{self._alog_tag}") as r:
@@ -1629,8 +2179,10 @@ class DfkvHiCache(HiCacheStorage):
         if name in ("kv", "__default__") and getattr(
                 self, "_pp_layers", None) is None:
             self._note_stage_layers(host_pool)
+        canonical_name = "kv" if name in ("kv", "__default__") else name
         self._note_pool_layout(
-            "kv" if name in ("kv", "__default__") else name, host_pool)
+            canonical_name, host_pool,
+            extra=self._pp_share_layout_extra(canonical_name, host_pool))
         # Per-page component count for this pool. Multi-pool layouts are never
         # guessed: a bad probe would otherwise collapse independent components
         # into one replicated "all" object and serve corrupt/incomplete state.
@@ -1683,19 +2235,23 @@ class DfkvHiCache(HiCacheStorage):
             count = len(ptrs)
             if count == 0 or len(sizes) != count:
                 raise RuntimeError("pool component probe returned empty/mismatched layout")
+            is_hybrid_mamba = False
             if hasattr(host_pool, "conv_state_elem_sizes"):
                 # A KDA/Mamba state pool: the model is hybrid linear-attention.
-                # SGLang's primary KV pool is then the dense full-attention
-                # child of the hybrid pool, whose start_layer is 0 on every PP
-                # stage, and no pool states the stage's absolute layers. Equal
-                # full-attention counts per stage (Kimi-K3.1 PP4: 6 each) would
-                # give every stage the same keys, so stages are named by PP.
+                # Under pp_share_boundaries with discovered global KDA/MLA
+                # topology (_pp_share_hybrid), split into canonical (layer_seg,
+                # head_group) coordinates so PP4/PP8/Decode share exact keys;
+                # otherwise fall back to stage-local PP keys or fail closed.
                 if getattr(self, "_pp_share", None):
-                    raise RuntimeError(
-                        "pp_share_boundaries needs absolute layer numbers; "
-                        "the pools of a hybrid linear-attention model have "
-                        "none")
-                stage_local = True
+                    if not getattr(self, "_pp_share_hybrid", False):
+                        raise RuntimeError(
+                            "pp_share_boundaries needs absolute layer numbers; "
+                            "the pools of a hybrid linear-attention model have "
+                            "none")
+                    stage_local = False
+                    is_hybrid_mamba = True
+                else:
+                    stage_local = True
                 names = [f"conv{i}" for i in range(
                     len(getattr(host_pool, "conv_state_elem_sizes") or []))]
                 if int(getattr(host_pool, "temporal_state_elem_size", 0)) > 0:
@@ -1734,24 +2290,39 @@ class DfkvHiCache(HiCacheStorage):
                 raise RuntimeError(
                     f"pool component metadata mismatch: {len(names)} != {count}")
             if getattr(self, "_pp_share", None):
-                if names != ["all"]:
-                    raise RuntimeError(
-                        f"pp_share_boundaries needs one-object pools; pool "
-                        f"{name!r} has components {names}")
-                self._note_pp_share_pool(
-                    "kv" if name in ("kv", "__default__") else name, host_pool)
+                if is_hybrid_mamba:
+                    self._note_pp_share_mamba_pool(canonical_name, host_pool, names)
+                else:
+                    if names != ["all"]:
+                        raise RuntimeError(
+                            f"pp_share_boundaries needs one-object pools; pool "
+                            f"{name!r} has components {names}")
+                    self._note_pp_share_pool(canonical_name, host_pool)
         except Exception as exc:
             self.registered_pools.pop(name, None)
             self._pool_component_names.pop(name, None)
             self._pool_replicated.pop(name, None)
             getattr(self, "_pool_logical", {}).pop(name, None)
-            getattr(self, "_pp_share_units", {}).pop(
-                "kv" if name in ("kv", "__default__") else name, None)
+            getattr(self, "_pp_share_units", {}).pop(canonical_name, None)
+            getattr(self, "_pp_share_mamba_meta", {}).pop(canonical_name, None)
+            _bp = getattr(self, "_mamba_bounce_pools", {}).pop(canonical_name, None)
+            if _bp is not None:
+                _bp.abandon()
             raise RuntimeError(
                 f"cannot discover physical layout for pool {name!r}") from exc
 
-        self._validate_pool_object_sizes(
-            sizes, context=f"HiCache host pool {name!r} components={tuple(names)}")
+        check_sizes = self._pp_share_post_split_sizes(canonical_name, sizes)
+        try:
+            self._validate_pool_object_sizes(
+                check_sizes, context=f"HiCache host pool {name!r} components={tuple(names)}")
+        except Exception:
+            getattr(self, "_pp_share_units", {}).pop(canonical_name, None)
+            getattr(self, "_pp_share_mamba_meta", {}).pop(canonical_name, None)
+            _bp = getattr(self, "_mamba_bounce_pools", {}).pop(canonical_name, None)
+            if _bp is not None:
+                _bp.abandon()
+            raise
+        self._warn_rdma_min_block_bytes(canonical_name, check_sizes)
 
         self._pool_component_names[name] = tuple(names)
         self._pool_replicated[name] = replicated
@@ -2134,7 +2705,7 @@ class DfkvHiCache(HiCacheStorage):
             tuple(components), self.is_mla)
         return _keys_from_frames(frames, page_hash)
 
-    def _shard(self, replicated: bool, layers=None) -> tuple:
+    def _shard(self, replicated: bool, layers=None, tp_override=None) -> tuple:
         """Which share of a page this rank's objects of one pool hold.
 
         Empty for a full replica (every rank of every shape holds the same
@@ -2148,10 +2719,14 @@ class DfkvHiCache(HiCacheStorage):
         layers on all stages.
         """
         shard = []
-        if not replicated and self.tp_size > 1:
+        if tp_override is not None:
+            tp_s, tp_r = tp_override
+            if not replicated and tp_s > 1:
+                shard.append(("tp", int(tp_s), int(tp_r)))
+        elif not replicated and self.tp_size > 1:
             shard.append(("tp", self.tp_size, self.tp_rank))
         if self.pcp_size > 1 and not (
-                replicated
+                (replicated or tp_override is not None)
                 and self.prefill_cp_storage_layout == "replicated"):
             shard.append(("pcp", self.pcp_size, self.pcp_rank))
         if self.dcp_size > 1:
@@ -2208,6 +2783,9 @@ class DfkvHiCache(HiCacheStorage):
         when an MTP draft is fused into the pool, else ``layer_num``). The
         pool's ``end_layer`` is not used: SGLang pools disagree on whether it
         is inclusive."""
+        if getattr(self, "_pp_share_hybrid", False) and getattr(
+                self, "_pp_layers", None) is not None:
+            return
         if not getattr(self, "enable_pp", False):
             return
         begin = getattr(host_pool, "start_layer", None)
@@ -2295,7 +2873,36 @@ class DfkvHiCache(HiCacheStorage):
                 f"pp_share_boundaries: pool {name!r} states no layer_num")
         mapping = getattr(pool, "_device_to_host_layer", None)
         live = getattr(pool, "_live_target_layers", None)
-        if mapping is not None and live is not None:
+        if getattr(self, "_pp_share_hybrid", False):
+            stage_full = [
+                l for l in self._pp_share_full_attn_ids if begin <= l < end]
+            if units != len(stage_full):
+                raise RuntimeError(
+                    f"pp_share_boundaries: hybrid pool {name!r} has layer_num="
+                    f"{units}, expected {len(stage_full)} full-attention layers "
+                    f"in [{begin}, {end})")
+            target = int(getattr(pool, "target_layer_num", None) or units)
+            if target != units:
+                raise RuntimeError(
+                    f"pp_share_boundaries: hybrid pool {name!r} has "
+                    f"target_layer_num={target} != layer_num={units} "
+                    "(fused draft layers are unsupported in hybrid pp_share)")
+            if mapping is not None and live is not None:
+                expected_local = list(range(units))
+                if sorted(live) != expected_local or [
+                        mapping[l] for l in expected_local] != expected_local:
+                    raise RuntimeError(
+                        f"pp_share_boundaries: hybrid pool {name!r} has non-identity "
+                        f"device_to_host_layer mapping ({mapping!r})")
+            slices = []
+            for b, e in segments:
+                idxs = [i for i, gid in enumerate(stage_full) if b <= gid < e]
+                if not idxs or idxs != list(range(idxs[0], idxs[0] + len(idxs))):
+                    raise RuntimeError(
+                        f"pp_share_boundaries: hybrid pool {name!r} segment "
+                        f"[{b}, {e}) maps to non-contiguous local layers {idxs}")
+                slices.append((idxs[0], len(idxs)))
+        elif mapping is not None and live is not None:
             drafts = list(getattr(pool, "_draft_device_layer_ids", []) or [])
             if drafts and not last:
                 raise RuntimeError(
@@ -2341,6 +2948,149 @@ class DfkvHiCache(HiCacheStorage):
                   "segments=%s layer_slices=%s of %d", name, begin, end,
                   segments, slices, units)
 
+    def _note_pp_share_mamba_pool(self, name: str, pool, components) -> None:
+        """Register canonical (layer_segment, head_group) mapping for a hybrid
+        KDA/Mamba state pool under pp_share_boundaries.
+
+        When local_heads == H_g (e.g. P_PP4 TP4 with H_g=24, or Decode D_C3
+        paired to 24 heads), transfers stay 100% zero-copy pointer offsets with
+        zero bounce buffer. When local_heads > H_g (e.g. P_PP8 TP2 with 48 heads
+        and H_g=24), a thread-safe pinned bounce pool handles the 2-line slice/
+        scatter per canonical head group."""
+        if getattr(pool, "layout", None) != "page_first_direct":
+            raise RuntimeError(
+                f"pp_share_boundaries needs --hicache-mem-layout "
+                f"page_first_direct; mamba pool {name!r} is "
+                f"{getattr(pool, 'layout', None)!r}")
+        if int(getattr(pool, "page_size", 0) or 0) != 1:
+            raise RuntimeError(
+                f"pp_share_boundaries: mamba pool {name!r} must have page_size=1, "
+                f"got {getattr(pool, 'page_size', None)!r}")
+        if list(components) != ["temporal", "conv0"]:
+            raise RuntimeError(
+                f"pp_share_boundaries: mamba pool {name!r} expects components "
+                f"['temporal', 'conv0'], got {list(components)!r}")
+        segments = self._pp_share_layer_segments()
+        begin, end = self._pp_share_range()
+        stage_kda = [l for l in self._pp_share_kda_ids if begin <= l < end]
+        units = int(getattr(pool, "num_mamba_layers", 0) or 0)
+        if units <= 0 or units != len(stage_kda):
+            raise RuntimeError(
+                f"pp_share_boundaries: mamba pool {name!r} has num_mamba_layers="
+                f"{units}, expected {len(stage_kda)} KDA layers in [{begin}, {end})")
+        t_shape = tuple(int(x) for x in getattr(pool, "temporal_state_shape", ()))
+        c_shapes = [
+            tuple(int(x) for x in s)
+            for s in (getattr(pool, "conv_state_shapes", None) or ())
+        ]
+        if len(t_shape) != 3 or t_shape[1] != t_shape[2] or t_shape[0] <= 0 or t_shape[1] <= 0:
+            raise RuntimeError(
+                f"pp_share_boundaries: mamba pool {name!r} unexpected "
+                f"temporal_state_shape={t_shape!r}")
+        local_heads, head_dim = t_shape[0], t_shape[1]
+        if len(c_shapes) != 1 or len(c_shapes[0]) != 2 or c_shapes[0][0] != 3:
+            raise RuntimeError(
+                f"pp_share_boundaries: mamba pool {name!r} unexpected "
+                f"conv_state_shapes={c_shapes!r} (expected single (3, 3*H*D) conv)")
+        if c_shapes[0][1] != 3 * local_heads * head_dim:
+            raise RuntimeError(
+                f"pp_share_boundaries: mamba pool {name!r} conv channels "
+                f"{c_shapes[0][1]} != 3 * local_heads({local_heads}) * head_dim({head_dim})")
+        if getattr(pool, "slot_state_device_tensors", None):
+            raise RuntimeError(
+                f"pp_share_boundaries: mamba pool {name!r} carries "
+                "slot_state_device_tensors, which is unsupported on zero-copy / "
+                "head-group split paths"
+            )
+        if self.pcp_size > 1 and self.prefill_cp_storage_layout == "replicated":
+            cp_tp_shared = getattr(self, "_cp_tp_group_sharing", None)
+            if cp_tp_shared is not True:
+                raise RuntimeError(
+                    f"pp_share_boundaries: mamba pool {name!r} with replicated "
+                    f"pcp_size={self.pcp_size} requires enable_cp_tp_group_sharing=True "
+                    f"(got {cp_tp_shared!r}); orthogonal TPxCP and unknown CP/TP "
+                    "sharing are unsupported and fail closed"
+                )
+            if self.tp_size != self.pcp_size or self.tp_rank != self.pcp_rank:
+                raise RuntimeError(
+                    f"pp_share_boundaries: cp_tp_group_sharing=True requires "
+                    f"tp_size==pcp_size and tp_rank==pcp_rank, got "
+                    f"tp={self.tp_rank}/{self.tp_size} pcp={self.pcp_rank}/{self.pcp_size}"
+                )
+        hg = int(self._pp_share_mamba_hg)
+        eff_tp_size = self.tp_size
+        eff_tp_rank = self.tp_rank
+        if eff_tp_size <= 0 or not (0 <= eff_tp_rank < eff_tp_size):
+            raise RuntimeError(
+                f"pp_share_boundaries: invalid mamba TP coordinate "
+                f"{eff_tp_rank}/{eff_tp_size}")
+        total_heads = local_heads * eff_tp_size
+        if total_heads % hg != 0 or local_heads % hg != 0:
+            raise RuntimeError(
+                f"pp_share_boundaries: mamba pool {name!r} local_heads={local_heads} "
+                f"(total={total_heads}) is incompatible with pp_share_mamba_hg={hg}")
+        num_hg = total_heads // hg
+        groups_per_rank = local_heads // hg
+        hg_indices = tuple(
+            eff_tp_rank * groups_per_rank + g for g in range(groups_per_rank))
+        slices = []
+        for b, e in segments:
+            idxs = [i for i, gid in enumerate(stage_kda) if b <= gid < e]
+            if not idxs or idxs != list(range(idxs[0], idxs[0] + len(idxs))):
+                raise RuntimeError(
+                    f"pp_share_boundaries: mamba pool {name!r} segment [{b}, {e}) "
+                    f"maps to non-contiguous KDA layers {idxs}")
+            slices.append((idxs[0], len(idxs)))
+        ends = [0] + [first + count for first, count in slices]
+        if [first for first, _ in slices] != ends[:-1] or ends[-1] != units:
+            raise RuntimeError(
+                f"pp_share_boundaries: mamba pool {name!r} segments {slices} do "
+                f"not tile its {units} KDA layers")
+        if not hasattr(self, "_pp_share_units"):
+            self._pp_share_units = {}
+        if not hasattr(self, "_pp_share_mamba_meta"):
+            self._pp_share_mamba_meta = {}
+        if not hasattr(self, "_mamba_bounce_pools"):
+            self._mamba_bounce_pools = {}
+        self._pp_share_units[name] = (units, tuple(slices))
+        self._pp_share_mamba_meta[name] = {
+            "units": units,
+            "slices": tuple(slices),
+            "hg": hg,
+            "num_hg": num_hg,
+            "local_heads": local_heads,
+            "head_dim": head_dim,
+            "conv_k": c_shapes[0][0],
+            "groups_per_rank": groups_per_rank,
+            "hg_indices": hg_indices,
+            "components": tuple(components),
+        }
+        if groups_per_rank > 1:
+            t_item = int(getattr(pool, "temporal_dtype").itemsize)
+            c_item = int(getattr(pool, "conv_dtype").itemsize)
+            per_ckpt = 0
+            for _first, count in slices:
+                t_sz = count * hg * head_dim * head_dim * t_item
+                c_sz = count * c_shapes[0][0] * 3 * hg * head_dim * c_item
+                per_ckpt += (
+                    ((t_sz + 63) & ~63) + ((c_sz + 63) & ~63)
+                ) * groups_per_rank
+            is_rdma = getattr(self, "transport_mode", None) == "rdma"
+            bp = _MambaBouncePool(
+                max(per_ckpt, 4096),
+                slots=4,
+                register_fn=self.register_memory if is_rdma else None,
+            )
+            self._mamba_bounce_pools[name] = bp
+            _log.info(
+                "dfkv: _MambaBouncePool pool=%s slots=%d slot_bytes=%d "
+                "total_bytes=%d active_mrs=%d",
+                name, bp.num_slabs, bp.slot_bytes, bp.total_bytes, bp.active_mrs)
+        _log.info("dfkv: pp_share_boundaries mamba pool=%s layers=[%d,%d) "
+                  "segments=%s kda_slices=%s hg=%d num_hg=%d hg_indices=%s "
+                  "zero_copy=%s", name, begin, end, segments, slices, hg,
+                  num_hg, hg_indices, groups_per_rank == 1)
+
     def _pp_share_range(self) -> tuple[int, int]:
         if self.enable_pp:
             return self._stage_layers()
@@ -2366,6 +3116,37 @@ class DfkvHiCache(HiCacheStorage):
                     sks.append(sk); sp.append(int(ptrs[i * sub + j])); ss.append(int(sizes[i * sub + j]))
             return sks, sp, ss
         layers, slices = units
+        mamba_meta = getattr(self, "_pp_share_mamba_meta", {}).get(pool)
+        if mamba_meta is not None:
+            # Zero-copy multi-component (temporal, conv0) path when local_heads == H_g.
+            ncomp = len(mamba_meta["components"])
+            if len(ptrs) != len(keys) * ncomp:
+                raise RuntimeError(
+                    f"pp_share_boundaries: mamba pool {pool!r} gave {len(ptrs)} "
+                    f"buffers for {len(keys)} pages x {ncomp} components")
+            for i, k in enumerate(keys):
+                comp_bases = []
+                for c in range(ncomp):
+                    size = int(sizes[i * ncomp + c])
+                    if size % layers:
+                        raise RuntimeError(
+                            f"pp_share_boundaries: mamba pool {pool!r} comp {c} "
+                            f"of {size} bytes is not {layers} equal layers")
+                    comp_bases.append((int(ptrs[i * ncomp + c]), size // layers))
+                page_keys = keys_fn(k)
+                expected = len(slices) * ncomp
+                if len(page_keys) != expected:
+                    raise RuntimeError(
+                        f"pp_share_boundaries: mamba pool {pool!r} key count "
+                        f"{len(page_keys)} != {expected}")
+                ki = 0
+                for first, count in slices:
+                    for base_ptr, stride in comp_bases:
+                        sks.append(page_keys[ki])
+                        sp.append(base_ptr + first * stride)
+                        ss.append(count * stride)
+                        ki += 1
+            return sks, sp, ss
         if len(ptrs) != len(keys):
             raise RuntimeError(
                 f"pp_share_boundaries: pool {pool!r} gave {len(ptrs)} buffers "
@@ -2503,7 +3284,36 @@ class DfkvHiCache(HiCacheStorage):
         return not self.is_mla or self._mla_replica_writer
 
     def _rank_writes_pool(self, name: str) -> bool:
-        """Write gate of one v2 pool: followers still write rank-sharded state."""
+        """Write gate of one v2 pool: followers still write rank-sharded state.
+
+        Under hybrid pp_share_boundaries with replicated Prefill-CP (pcp_size > 1),
+        SGLang runs the KDA recurrence over the whole sequence on every CP rank
+        (kimi_k3.py forward_pre_o_proj gathers it with
+        cp_interleave_to_sequence_order). Only SGLang's CP-TP group sharing is
+        supported (cp_tp_group_sharing_hook.py: the CP group is the TP group and
+        linear attention keeps its TP head partition): each CP rank owns disjoint
+        KDA/Mamba head groups (tp_rank == pcp_rank), so every rank writes its own
+        groups, with no key overlap. Anything else (False or None) fails closed.
+        """
+        if (
+            name in getattr(self, "_pp_share_mamba_meta", {})
+            and self.pcp_size > 1
+            and self.prefill_cp_storage_layout == "replicated"
+        ):
+            cp_tp_shared = getattr(self, "_cp_tp_group_sharing", None)
+            if cp_tp_shared is not True:
+                raise RuntimeError(
+                    f"pp_share_boundaries: mamba pool {name!r} with replicated "
+                    f"pcp_size={self.pcp_size} requires cp_tp_group_sharing=True, "
+                    f"got {cp_tp_shared!r}"
+                )
+            if self.tp_size != self.pcp_size or self.tp_rank != self.pcp_rank:
+                raise RuntimeError(
+                    f"pp_share_boundaries: cp_tp_group_sharing=True requires "
+                    f"tp_size==pcp_size and tp_rank==pcp_rank, got "
+                    f"tp={self.tp_rank}/{self.tp_size} pcp={self.pcp_rank}/{self.pcp_size}"
+                )
+            return True
         return self._rank_writes_kv() or not self._pool_is_replicated(name)
 
     def _retain_side_pools(self):
@@ -3511,6 +4321,21 @@ class DfkvHiCache(HiCacheStorage):
         if pool_name in ("kv", "__default__"):
             return self._keys(page_hash, device)
         components = self._pool_components(pool_name)
+        mamba_meta = getattr(self, "_pp_share_mamba_meta", {}).get(pool_name)
+        if mamba_meta is not None:
+            segments = self._pp_share_segments()
+            pool_id = self._pool_id(pool_name, len(components), device)
+            num_hg = mamba_meta["num_hg"]
+            hg_indices = mamba_meta["hg_indices"]
+            frames = tuple(
+                frame
+                for layers in segments
+                for hg in hg_indices
+                for frame in _key_frames(
+                    pool_id, tuple(components),
+                    self._shard(False, layers, tp_override=(num_hg, hg)))
+            )
+            return _keys_from_frames(frames, page_hash)
         frames = self._key_frames(
             self._pool_id(pool_name, len(components), device),
             tuple(components), self._pool_is_replicated(pool_name))
@@ -3519,6 +4344,14 @@ class DfkvHiCache(HiCacheStorage):
     def _pool_sub(self, pool_name: str) -> int:
         if pool_name in ("kv", "__default__"):
             return self._sub()
+        mamba_meta = getattr(self, "_pp_share_mamba_meta", {}).get(pool_name)
+        if mamba_meta is not None:
+            segments = self._pp_share_segments()
+            return (
+                len(self._pool_components(pool_name))
+                * len(mamba_meta["hg_indices"])
+                * (len(segments) if segments else 1)
+            )
         segments = self._pp_share_segments()
         return len(self._pool_components(pool_name)) * (
             len(segments) if segments else 1)
@@ -3596,79 +4429,237 @@ class DfkvHiCache(HiCacheStorage):
         segments = []
         sks, sp, ss = [], [], []
         marker_buffers = []  # keep per-pool GET destinations alive through native I/O
-        for tr in transfers:
-            name = str(tr.name)
-            keys = tr.keys or []
-            # Only rank 0 writes physically replicated pools. A follower must
-            # still write rank-sharded state: MHA K/V shards and recurrent
-            # temporal/conv components hold different bytes on every rank.
-            # Skipping those writes loses 15/16 of a TP16 Kimi-K3 recurrent
-            # state and can silently change generated output after an L3 hit.
-            # Replication is inferred from the registered host layout, not a
-            # model-name allowlist, and _pool_keys carries the matching
-            # component/rank coordinates. Thus the write gate and collision
-            if putting and not self._rank_writes_pool(name):
-                results[name] = [True] * len(keys)
-                continue
-            pool = self.registered_pools[name]
-            logical = getattr(self, "_pool_logical", {}).get(name, False)
-            if not logical:
-                meta = pool.get_page_buffer_meta(tr.host_indices)
-                if _meta_has_no_layout(meta):
-                    # Late no-layout declaration: the pool registered with a
-                    # physical-looking probe but now reports "no host buffer".
-                    # Same contract as registration time — flip to marker-only.
-                    if not hasattr(self, "_pool_logical"):
-                        self._pool_logical = {}
-                    self._pool_logical[name] = logical = True
-                    self._note_logical_anchor_once()
-            if logical:
+        mamba_scatters = []  # (page_start, page_end, [(dst_view, bounce_view), ...])
+        chunked_mamba_io_nbytes = 0
+        chunked_mamba_io_seconds = 0.0
+        chunked_mamba_recovered = 0
+        chunked_mamba_pools = []
+        with contextlib.ExitStack() as bounce_stack:
+            for tr in transfers:
+                name = str(tr.name)
+                keys = tr.keys or []
+                # Only rank 0 writes physically replicated pools. A follower must
+                # still write rank-sharded state: MHA K/V shards and recurrent
+                # temporal/conv components hold different bytes on every rank.
+                # Skipping those writes loses 15/16 of a TP16 Kimi-K3 recurrent
+                # state and can silently change generated output after an L3 hit.
+                # Replication is inferred from the registered host layout, not a
+                # model-name allowlist, and _pool_keys carries the matching
+                # component/rank coordinates. Thus the write gate and collision
+                if putting and not self._rank_writes_pool(name):
+                    results[name] = [True] * len(keys)
+                    continue
+                pool = self.registered_pools[name]
+                logical = getattr(self, "_pool_logical", {}).get(name, False)
+                mamba_meta = getattr(self, "_pp_share_mamba_meta", {}).get(name)
+                if mamba_meta is not None and mamba_meta["groups_per_rank"] > 1:
+                    # Head-split Mamba path (e.g. PP8·TP2 48h -> canonical H_g=24).
+                    # Invoke SGLang's get_page_buffer_meta first so all native
+                    # safety guards (slot_state_device_tensors, layout, page_size,
+                    # bounds) remain enforced identically to the zero-copy path.
+                    meta = pool.get_page_buffer_meta(tr.host_indices)
+                    if _meta_has_no_layout(meta):
+                        raise RuntimeError(
+                            f"pp_share_boundaries: head-split mamba pool {name!r} "
+                            "returned no physical layout"
+                        )
+                    sub = self._pool_sub(name)
+                    slices = mamba_meta["slices"]
+                    hg = mamba_meta["hg"]
+                    groups_per_rank = mamba_meta["groups_per_rank"]
+                    head_dim = mamba_meta["head_dim"]
+                    conv_k = mamba_meta["conv_k"]
+                    t_buf = pool.temporal_buffer
+                    c_buf = pool.conv_buffer[0]
+                    t_item = int(t_buf.element_size())
+                    c_item = int(c_buf.element_size())
+                    slots = (
+                        tr.host_indices.tolist()
+                        if hasattr(tr.host_indices, "tolist")
+                        else list(tr.host_indices)
+                    )
+                    if len(slots) != len(keys):
+                        raise RuntimeError(
+                            f"pp_share_boundaries: mamba pool {name!r} slot count "
+                            f"{len(slots)} != key count {len(keys)}")
+                    if not keys:
+                        results[name] = []
+                        continue
+                    per_key_bytes = 0
+                    for _first, count in slices:
+                        t_sz = count * hg * head_dim * head_dim * t_item
+                        c_sz = count * conv_k * 3 * hg * head_dim * c_item
+                        per_key_bytes += (
+                            ((t_sz + 63) & ~63) + ((c_sz + 63) & ~63)
+                        ) * groups_per_rank
+                    bounce_pool = self._mamba_bounce_pools[name]
+                    max_chunk = max(1, bounce_pool.slot_bytes // max(1, per_key_bytes))
+
+                    def _pack_mamba_chunk(chunk_keys, chunk_slots, slab):
+                        c_sks, c_sp, c_ss, c_scatters = [], [], [], []
+                        slab_base = int(slab.data_ptr())
+                        off = 0
+                        for ci, k in enumerate(chunk_keys):
+                            slot = int(chunk_slots[ci])
+                            page_keys = self._pool_keys(name, k)
+                            page_start = len(c_sks)
+                            page_copies = []
+                            ki = 0
+                            for first, count in slices:
+                                t_seg = t_buf[slot, first:first + count]
+                                c_seg = c_buf[slot, first:first + count].view(
+                                    count, 1, conv_k, 3, groups_per_rank, hg * head_dim)
+                                t_sz = count * hg * head_dim * head_dim * t_item
+                                c_sz = count * conv_k * 3 * hg * head_dim * c_item
+                                for g in range(groups_per_rank):
+                                    t_src = t_seg[:, :, g * hg:(g + 1) * hg, :, :]
+                                    t_dst = slab[off:off + t_sz].view(t_buf.dtype).reshape(t_src.shape)
+                                    if putting:
+                                        t_dst.copy_(t_src)
+                                    else:
+                                        page_copies.append((t_src, t_dst))
+                                    c_sks.append(page_keys[ki])
+                                    c_sp.append(slab_base + off)
+                                    c_ss.append(t_sz)
+                                    off = (off + t_sz + 63) & ~63
+                                    ki += 1
+
+                                    c_src = c_seg[:, :, :, :, g, :]
+                                    c_dst = slab[off:off + c_sz].view(c_buf.dtype).reshape(c_src.shape)
+                                    if putting:
+                                        c_dst.copy_(c_src)
+                                    else:
+                                        page_copies.append((c_src, c_dst))
+                                    c_sks.append(page_keys[ki])
+                                    c_sp.append(slab_base + off)
+                                    c_ss.append(c_sz)
+                                    off = (off + c_sz + 63) & ~63
+                                    ki += 1
+                            if not putting:
+                                c_scatters.append((page_start, len(c_sks), page_copies))
+                        return c_sks, c_sp, c_ss, c_scatters
+
+                    def _lease_slab(stack):
+                        """A slab, or None: this pool's pages then fail
+                        instead of blocking the I/O thread behind a stuck
+                        holder."""
+                        try:
+                            return stack.enter_context(bounce_pool.lease(
+                                min(len(keys), max_chunk) * per_key_bytes,
+                                timeout=_MAMBA_BOUNCE_LEASE_TIMEOUT_S))
+                        except TimeoutError:
+                            _log.warning(
+                                "dfkv: no Mamba bounce slab for pool %r within "
+                                "%.0fs; %d page(s) fail this %s", name,
+                                _MAMBA_BOUNCE_LEASE_TIMEOUT_S, len(keys),
+                                "PUT" if putting else "GET")
+                            results[name] = [False] * len(keys)
+                            return None
+
+                    if len(keys) <= max_chunk:
+                        # Fast path: fits in 1 fixed slab alongside KV & Indexer.
+                        slab = _lease_slab(bounce_stack)
+                        if slab is None:
+                            continue
+                        start = len(sks)
+                        c_sks, c_sp, c_ss, c_scatters = _pack_mamba_chunk(keys, slots, slab)
+                        sks.extend(c_sks); sp.extend(c_sp); ss.extend(c_ss)
+                        for p_start, p_end, p_copies in c_scatters:
+                            mamba_scatters.append((start + p_start, start + p_end, p_copies))
+                        segments.append((name, len(keys), sub, start, len(sks)))
+                    else:
+                        # Bounded chunked waves: reuse a single fixed slab across
+                        # sub-batches so pinned memory NEVER grows past the cap.
+                        pool_res = []
+                        with contextlib.ExitStack() as chunk_stack:
+                            slab = _lease_slab(chunk_stack)
+                            if slab is None:
+                                continue
+                            for idx0 in range(0, len(keys), max_chunk):
+                                ck = keys[idx0:idx0 + max_chunk]
+                                cs = slots[idx0:idx0 + max_chunk]
+                                c_sks, c_sp, c_ss, c_scatters = _pack_mamba_chunk(ck, cs, slab)
+                                ct0 = time.perf_counter()
+                                if putting:
+                                    c_flat, c_rec = self._put_flat(
+                                        c_sks, c_sp, c_ss, [False] * len(c_sks))
+                                    chunked_mamba_recovered += c_rec
+                                else:
+                                    c_flat = self._get_flat(c_sks, c_sp, c_ss)
+                                    for p_start, p_end, p_copies in c_scatters:
+                                        if all(c_flat[p_start:p_end]):
+                                            for dst_view, bounce_view in p_copies:
+                                                dst_view.copy_(bounce_view)
+                                chunked_mamba_io_seconds += time.perf_counter() - ct0
+                                chunked_mamba_io_nbytes += sum(c_ss)
+                                pool_res.extend(self._fold(c_flat, len(ck), sub))
+                        results[name] = pool_res
+                        chunked_mamba_pools.append(name)
+                    continue
+                if not logical:
+                    meta = pool.get_page_buffer_meta(tr.host_indices)
+                    if _meta_has_no_layout(meta):
+                        # Late no-layout declaration: the pool registered with a
+                        # physical-looking probe but now reports "no host buffer".
+                        # Same contract as registration time — flip to marker-only.
+                        if not hasattr(self, "_pool_logical"):
+                            self._pool_logical = {}
+                        self._pool_logical[name] = logical = True
+                        self._note_logical_anchor_once()
+                if logical:
+                    sub = self._pool_sub(name)
+                    start = len(sks)
+                    # GET destinations are indexed by the position in this call
+                    # (distinct across all its marker pools).
+                    markers, marker_ptr = self._marker_buffer(
+                        1 if putting else start + len(keys) * sub, put=putting)
+                    marker_buffers.append(markers)
+                    for k in keys:
+                        for sk in self._pool_keys(name, k):
+                            sp.append(marker_ptr if putting else marker_ptr + len(sks))
+                            sks.append(sk); ss.append(1)
+                    segments.append((name, len(keys), sub, start, len(sks)))
+                    continue
+                ptrs, sizes = meta
                 sub = self._pool_sub(name)
                 start = len(sks)
-                # GET destinations are indexed by the position in this call
-                # (distinct across all its marker pools).
-                markers, marker_ptr = self._marker_buffer(
-                    1 if putting else start + len(keys) * sub, put=putting)
-                marker_buffers.append(markers)
-                for k in keys:
-                    for sk in self._pool_keys(name, k):
-                        sp.append(marker_ptr if putting else marker_ptr + len(sks))
-                        sks.append(sk); ss.append(1)
+                page_keys, page_ptrs, page_sizes = self._page_objects(
+                    "kv" if name in ("kv", "__default__") else name, keys, ptrs,
+                    sizes, lambda k, name=name: self._pool_keys(name, k), sub)
+                sks.extend(page_keys); sp.extend(page_ptrs); ss.extend(page_sizes)
                 segments.append((name, len(keys), sub, start, len(sks)))
-                continue
-            ptrs, sizes = meta
-            sub = self._pool_sub(name)
-            start = len(sks)
-            page_keys, page_ptrs, page_sizes = self._page_objects(
-                "kv" if name in ("kv", "__default__") else name, keys, ptrs,
-                sizes, lambda k, name=name: self._pool_keys(name, k), sub)
-            sks.extend(page_keys); sp.extend(page_ptrs); ss.extend(page_sizes)
-            segments.append((name, len(keys), sub, start, len(sks)))
-        t0 = time.perf_counter()
-        recovered = 0
-        if sks and putting:
-            # Only the KV goes through the existence gate: a side pool's
-            # objects (Mamba state, DSA indexer) are a fraction of a page's
-            # bytes, and their probe is a round trip -- and a retention
-            # renewal journaled by every node -- ahead of every backup.
-            gated = [False] * len(sks)
-            for name, _nkeys, _sub, start, end in segments:
-                if name in ("kv", "__default__"):
-                    gated[start:end] = [True] * (end - start)
-            flat, recovered = self._put_flat(sks, sp, ss, gated)
-        elif sks:
-            flat = self._get_flat(sks, sp, ss)
-        else:
-            flat = []
-        # The actual I/O cost/volume for the v2 metrics. ss covers only pools
-        # that did I/O (MLA backup_skip pools were `continue`d before
-        # appending), so bytes are 0 on a pure skip.
-        io = _V2Io(nbytes=sum(ss), seconds=time.perf_counter() - t0,
-                   pools=tuple(seg[0] for seg in segments),
-                   recovered=recovered)
-        for name, nkeys, sub, start, end in segments:
-            results[name] = self._fold(flat[start:end], nkeys, sub)
-        return results, io
+            t0 = time.perf_counter()
+            recovered = 0
+            if sks and putting:
+                # Only the KV goes through the existence gate: a side pool's
+                # objects (Mamba state, DSA indexer) are a fraction of a page's
+                # bytes, and their probe is a round trip -- and a retention
+                # renewal journaled by every node -- ahead of every backup.
+                gated = [False] * len(sks)
+                for name, _nkeys, _sub, start, end in segments:
+                    if name in ("kv", "__default__"):
+                        gated[start:end] = [True] * (end - start)
+                flat, recovered = self._put_flat(sks, sp, ss, gated)
+            elif sks:
+                flat = self._get_flat(sks, sp, ss)
+                for page_start, page_end, page_copies in mamba_scatters:
+                    if all(flat[page_start:page_end]):
+                        for dst_view, bounce_view in page_copies:
+                            dst_view.copy_(bounce_view)
+            else:
+                flat = []
+            # The actual I/O cost/volume for the v2 metrics. ss covers only pools
+            # that did I/O (MLA backup_skip pools were `continue`d before
+            # appending), so bytes are 0 on a pure skip.
+            io = _V2Io(
+                nbytes=sum(ss) + chunked_mamba_io_nbytes,
+                seconds=(time.perf_counter() - t0) + chunked_mamba_io_seconds,
+                pools=tuple(seg[0] for seg in segments) + tuple(chunked_mamba_pools),
+                recovered=recovered + chunked_mamba_recovered,
+            )
+            for name, nkeys, sub, start, end in segments:
+                results[name] = self._fold(flat[start:end], nkeys, sub)
+            return results, io
 
     def batch_set_v2(self, transfers, extra_info=None) -> dict:
         nkeys = sum(len(tr.keys or []) for tr in (transfers or []))
