@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+## 2.53.0 — 2026-12-19
+
+- Log-structured engine (fix): under many concurrent large writes, PUTs
+  could detach open segments before the sealer queue had room, and later
+  writers could overtake earlier ones, causing long PUT latency, client
+  timeouts and an unbounded backlog of unqueued segments. Segment
+  switches now go in FIFO order and only once the sealer queue has room;
+  a waiting PUT reuses space that frees up meanwhile. The cleaner keeps
+  switching its relocation segment without waiting for a PUT's turn. New
+  metrics `dfkv_lse_switch_turn_waits_total` /
+  `dfkv_lse_switch_turn_wait_microseconds_total`; the other switch waits
+  now count wait intervals.
+- Log-structured engine (fix): when extending the LSN range failed to
+  write the superblock, the PUT that triggered it still got an LSN and
+  answered `kOk`. Such PUTs (and the unwritten chunks of a batch, and a
+  relocation) now abort with `kIOError` and release what they reserved.
+
 - HiCache: `pp_share_boundaries` now covers hybrid linear-attention models
   such as Kimi-K3.1. Pools with different PP and TP shapes (PP4·TP4,
   PP8·TP2, Prefill CP2) share KV, indexer and Mamba/KDA objects: Mamba
