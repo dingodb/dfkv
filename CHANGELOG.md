@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+## 2.53.1 — 2026-12-20
+
+- Peer transfer (fix): size the runtime pointer-attribute storage for the
+  CUDA 13.0/13.5 ABI, retry a runtime that is loaded after the first probe,
+  and use the runtime host-mapping fallback only for device memory.
+- Connector lifecycle (fix): workers inherited across a fork no longer make
+  shutdown wait forever. LMCache waits for peer snapshots before releasing
+  its native handle, including when close is requested inside the callback.
+  Telemetry rejects pollers racing the final recorder release, and HiCache
+  stops the process-wide hot-config watcher only with its last instance.
+- HiCache (fix): hybrid model configuration now distinguishes complete
+  0-based and 1-based layer lists instead of assuming one convention, checks
+  an explicit `mamba_ssm_dtype` against every Mamba pool, and enforces the
+  128 MiB Mamba bounce-pool cap. RDMA small-object diagnostics include the
+  DSA indexer. Document and test `pp_share_mamba_hg=12` for sharing across
+  TP8/TP4/TP2 ranks with 12/24/48 local heads.
+- Regression coverage now exercises the full CUDA runtime ABI, a real PUT at
+  the cleaner's segment-switch turn, and explicitly aligned cross-device QP
+  numbers. Cache keys, wire protocols and on-disk formats are unchanged.
+
 ## 2.53.0 — 2026-12-19
 
 - Log-structured engine (fix): under many concurrent large writes, PUTs
