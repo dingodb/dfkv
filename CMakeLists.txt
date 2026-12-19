@@ -217,6 +217,25 @@ if(DFKV_BUILD_TESTS)
     SOVERSION 1
     LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/sim_cuda)
 
+  # Runtime libraries for xfer_cuda_test. CUDA 11/12 write the original
+  # attribute prefix; CUDA 13 also writes its reserved extension.
+  foreach(cudart_major 11 12 13)
+    set(cudart_target dfkv_fake_cudart${cudart_major})
+    set(cudart_soversion ${cudart_major})
+    if(cudart_major EQUAL 11)
+      set(cudart_soversion 11.0)
+    endif()
+    add_library(${cudart_target} SHARED
+      ${CMAKE_CURRENT_SOURCE_DIR}/test/xfer/fake_cudart.cc)
+    target_compile_definitions(${cudart_target} PRIVATE
+      DFKV_FAKE_CUDART_ABI=${cudart_major})
+    set_target_properties(${cudart_target} PROPERTIES
+      OUTPUT_NAME cudart
+      VERSION ${cudart_major}.0
+      SOVERSION ${cudart_soversion}
+      LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/fake_cudart/${cudart_major})
+  endforeach()
+
   file(GLOB_RECURSE DFKV_TESTS CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/test/*_test.cc)
   # rdma_loopback_test needs the RDMA transport/server symbols -> RDMA build only.
   list(REMOVE_ITEM DFKV_TESTS ${CMAKE_CURRENT_SOURCE_DIR}/test/transport/rdma_loopback_test.cc)
@@ -247,6 +266,11 @@ if(DFKV_BUILD_TESTS)
       add_dependencies(${name} dfkv_fake_cuda)
       target_compile_definitions(${name} PRIVATE
         DFKV_FAKE_CUDA_DIR="${CMAKE_BINARY_DIR}/fake_cuda")
+    endif()
+    if(name STREQUAL "xfer_cuda_test")
+      add_dependencies(${name} dfkv_fake_cudart11 dfkv_fake_cudart12 dfkv_fake_cudart13)
+      target_compile_definitions(${name} PRIVATE
+        DFKV_FAKE_CUDART_ROOT="${CMAKE_BINARY_DIR}/fake_cudart")
     endif()
     # node_dedup_gpu_test drives real CUDA (arenas, contexts, cross-process
     # IPC via fork+exec). Under `ctest -j N` on the B200 gate it otherwise runs
@@ -293,6 +317,9 @@ if(DFKV_BUILD_TESTS)
     add_executable(xfer_engine_rdma_test ${CMAKE_CURRENT_SOURCE_DIR}/test/xfer/xfer_engine_rdma_test.cc)
     target_link_libraries(xfer_engine_rdma_test PRIVATE dfkv_core GTest::gtest_main
                           dfkv_unit_test_defaults)
+    add_dependencies(xfer_engine_rdma_test dfkv_fake_cudart13)
+    target_compile_definitions(xfer_engine_rdma_test PRIVATE
+      DFKV_FAKE_CUDART13_DIR="${CMAKE_BINARY_DIR}/fake_cudart/13")
     gtest_discover_tests(xfer_engine_rdma_test PROPERTIES
       RESOURCE_LOCK gpu_rdma_hw)
   endif()

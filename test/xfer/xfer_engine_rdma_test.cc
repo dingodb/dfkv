@@ -1,12 +1,13 @@
 // Peer transfer engine over real verbs (Soft-RoCE in CI, mlx5 on GPU hosts).
 // Host memory only: the CUDA IPC path is exercised by dfkv_xfer_bench.
 #include <infiniband/verbs.h>
+#include <dlfcn.h>
 #include <stdlib.h>
+#include <sys/mman.h>
 
 #include <algorithm>
 #include <atomic>
 #include <memory>
-#include <cstdio>
 #include <cstring>
 #include <string>
 #include <thread>
@@ -275,32 +276,71 @@ TEST_F(XferEngineRdma, TwoRailsStripeEveryRail) {
   EXPECT_EQ(init->Stats().rdma_writes, n / (16 << 10));
 }
 
-// Allocates and frees QPs on the device that is behind until both devices
-// hand out the same next QP number (devices that number QPs sequentially,
-// e.g. mlx5). Best effort: returns false if they never meet.
-bool AlignNextQpNumbers(const std::string& a, const std::string& b) {
-  int n = 0;
-  ibv_device** list = ibv_get_device_list(&n);
-  if (list == nullptr) return false;
+TEST_F(XferEngineRdma, HostRegistrationFailureDoesNotUseRuntimeMapping) {
+  auto init = Make(first_);
+  ASSERT_TRUE(init);
+  void* runtime = ::dlopen(DFKV_FAKE_CUDART13_DIR "/libcudart.so.13", RTLD_NOW | RTLD_LOCAL);
+  ASSERT_NE(runtime, nullptr) << ::dlerror();
+  Buf mapped(4096);
+  auto* host_mapping = static_cast<void**>(::dlsym(runtime, "fake_cudart_host_mapping"));
+  ASSERT_NE(host_mapping, nullptr);
+  *host_mapping = mapped.data;
+
+  // PROT_NONE makes direct registration fail even though the address range
+  // exists. The fake runtime would offer a valid replacement mapping if the
+  // engine incorrectly treated this ordinary host registration as device VRAM.
+  void* inaccessible = ::mmap(nullptr, mapped.size, PROT_NONE,
+                              MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  ASSERT_NE(inaccessible, MAP_FAILED);
+  EXPECT_NE(init->Register(reinterpret_cast<uint64_t>(inaccessible), mapped.size), 0);
+  EXPECT_EQ(::munmap(inaccessible, mapped.size), 0);
+}
+
+// Owns the QPs used to bring two sequentially numbered devices to the same
+// QPN. Keeping every padding QP alive is important: destroying the QP just
+// probed can make the device immediately hand out that same number again.
+struct QpAlignment {
   struct Dev {
     ibv_context* ctx = nullptr;
     ibv_pd* pd = nullptr;
     ibv_cq* cq = nullptr;
+    std::vector<ibv_qp*> padding;
   } dev[2];
+
+  ~QpAlignment() {
+    for (Dev& d : dev) {
+      for (ibv_qp* qp : d.padding) ibv_destroy_qp(qp);
+      if (d.cq != nullptr) ibv_destroy_cq(d.cq);
+      if (d.pd != nullptr) ibv_dealloc_pd(d.pd);
+      if (d.ctx != nullptr) ibv_close_device(d.ctx);
+    }
+  }
+};
+
+// Best effort: returns null when these devices cannot be aligned. The caller
+// keeps the result alive until the real lane has allocated its first QPs.
+std::unique_ptr<QpAlignment> AlignNextQpNumbers(const std::string& a, const std::string& b) {
+  int n = 0;
+  ibv_device** list = ibv_get_device_list(&n);
+  if (list == nullptr) return nullptr;
+  auto aligned = std::make_unique<QpAlignment>();
   for (int i = 0; i < n; ++i) {
     const std::string name = ibv_get_device_name(list[i]);
-    if (name == a && dev[0].ctx == nullptr) dev[0].ctx = ibv_open_device(list[i]);
-    else if (name == b && dev[1].ctx == nullptr) dev[1].ctx = ibv_open_device(list[i]);
+    if (name == a && aligned->dev[0].ctx == nullptr) {
+      aligned->dev[0].ctx = ibv_open_device(list[i]);
+    } else if (name == b && aligned->dev[1].ctx == nullptr) {
+      aligned->dev[1].ctx = ibv_open_device(list[i]);
+    }
   }
   ibv_free_device_list(list);
-  bool ok = dev[0].ctx != nullptr && dev[1].ctx != nullptr;
-  for (Dev& d : dev) {
+  bool ok = aligned->dev[0].ctx != nullptr && aligned->dev[1].ctx != nullptr;
+  for (auto& d : aligned->dev) {
     if (!ok) break;
     d.pd = ibv_alloc_pd(d.ctx);
     d.cq = ibv_create_cq(d.ctx, 4, nullptr, nullptr, 0);
     ok = d.pd != nullptr && d.cq != nullptr;
   }
-  auto next = [&](Dev& d) -> uint32_t {  // the number the device just handed out
+  auto next = [&](QpAlignment::Dev& d) -> uint32_t {
     ibv_qp_init_attr ia{};
     ia.send_cq = d.cq;
     ia.recv_cq = d.cq;
@@ -308,25 +348,18 @@ bool AlignNextQpNumbers(const std::string& a, const std::string& b) {
     ia.cap.max_send_wr = ia.cap.max_recv_wr = ia.cap.max_send_sge = ia.cap.max_recv_sge = 1;
     ibv_qp* qp = ibv_create_qp(d.pd, &ia);
     if (qp == nullptr) return 0;
-    const uint32_t qpn = qp->qp_num;
-    ibv_destroy_qp(qp);
-    return qpn;
+    d.padding.push_back(qp);
+    return qp->qp_num;
   };
-  bool met = false;
   if (ok) {
-    uint32_t qa = next(dev[0]), qb = next(dev[1]);
+    uint32_t qa = next(aligned->dev[0]), qb = next(aligned->dev[1]);
     for (int i = 0; i < 100000 && qa != 0 && qb != 0 && qa != qb; ++i) {
-      if (qa < qb) qa = next(dev[0]);
-      else qb = next(dev[1]);
+      if (qa < qb) qa = next(aligned->dev[0]);
+      else qb = next(aligned->dev[1]);
     }
-    met = qa != 0 && qa == qb;
+    if (qa != 0 && qa == qb) return aligned;
   }
-  for (Dev& d : dev) {
-    if (d.cq != nullptr) ibv_destroy_cq(d.cq);
-    if (d.pd != nullptr) ibv_dealloc_pd(d.pd);
-    if (d.ctx != nullptr) ibv_close_device(d.ctx);
-  }
-  return met;
+  return nullptr;
 }
 
 // Several local rails over one reused lane: QP numbers are unique per device
@@ -343,11 +376,12 @@ TEST_F(XferEngineRdma, SharedQpNumbersAcrossRailsKeepTheLaneHealthy) {
   Buf src(n), dst(n);
   ASSERT_EQ(target->Register(dst.addr(), n), 0);
   ASSERT_EQ(init->Register(src.addr(), n), 0);
-  // The lane is created by the first write: its first QP on each rail then
-  // gets the same number.
-  if (!AlignNextQpNumbers(rails_[0], rails_[1])) {
-    std::printf("note: QP numbers of %s and %s not aligned\n", rails_[0].c_str(),
-                rails_[1].c_str());
+  // The lane is created by the first write. Keep the aligned QPNs occupied
+  // until both peers have constructed that lane, so its first QP on each rail
+  // really has the shared number rather than merely hoping the probe worked.
+  auto alignment = AlignNextQpNumbers(rails_[0], rails_[1]);
+  if (alignment == nullptr) {
+    GTEST_SKIP() << "cannot construct equal QP numbers on " << rails_[0] << " and " << rails_[1];
   }
   // 256 slices a call; 200 calls post far more WRs than one send queue holds.
   for (int round = 0; round < 200; ++round) {
@@ -355,6 +389,7 @@ TEST_F(XferEngineRdma, SharedQpNumbersAcrossRailsKeepTheLaneHealthy) {
     uint64_t s = src.addr(), d = dst.addr(), l = n;
     ASSERT_EQ(init->BatchWrite(target->session_id(), &s, &d, &l, 1), 0) << "round " << round;
     ASSERT_EQ(std::memcmp(src.data, dst.data, n), 0) << "round " << round;
+    if (round == 0) alignment.reset();
   }
   EXPECT_EQ(init->Stats().lanes, 1u);
 }

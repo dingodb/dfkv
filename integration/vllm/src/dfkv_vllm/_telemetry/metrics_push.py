@@ -708,6 +708,7 @@ _recorder = _NoopRecorder()  # type: ignore[assignment]
 _configured = False
 _users = 0
 _atexit_registered = False
+_generation = 0
 _cfg_lock = threading.Lock()
 
 
@@ -722,7 +723,7 @@ def configure(cfg: Optional[dict] = None, connector_type: str = "",
     the final export and allows a later connector in the same process to
     reconfigure cleanly.
     """
-    global _recorder, _configured, _users, _atexit_registered
+    global _recorder, _configured, _users, _generation, _atexit_registered
     with _cfg_lock:
         _users += 1
         if _configured:
@@ -1020,14 +1021,28 @@ def start_peer_latency_poller(get_text, interval_s=10.0):
     """Start the per-peer latency poller bound to the active recorder. No-op when
     metrics are disabled. ``get_text()`` returns the C client snapshot text (e.g.
     via dfkv_stats_snapshot). Returns the poller (or None)."""
-    if not _recorder.enabled:
-        return None
-    poller = PeerLatencyPoller(get_text, _recorder, interval_s)
     with _cfg_lock:
+        if not _recorder.enabled:
+            return None
+        generation = _generation
+        poller = PeerLatencyPoller(get_text, _recorder, interval_s)
         _peer_pollers.add(poller)
-    # Another connector can start its own poller during the first snapshot.
-    # Each caller must stop the reader that borrows its own handle.
-    poller.start()
+    try:
+        # The first snapshot is synchronous and may call back into telemetry;
+        # never hold the configuration lock while it runs.
+        poller.start()
+    except BaseException:
+        with _cfg_lock:
+            _peer_pollers.discard(poller)
+        raise
+    with _cfg_lock:
+        current = generation == _generation and poller in _peer_pollers
+    if not current:
+        # The last release/shutdown may have drained this poller while its
+        # first snapshot was running. Do not return a live reader bound to the
+        # recorder that was just shut down.
+        poller.stop(timeout=None)
+        return None
     return poller
 
 
@@ -1046,7 +1061,7 @@ def _stop_state(recorder, pollers, *, flush=True) -> None:
 
 def release() -> None:
     """Release one connector's telemetry lifecycle reference."""
-    global _recorder, _configured, _users
+    global _recorder, _configured, _users, _generation
     with _cfg_lock:
         if _users <= 0:
             return
@@ -1057,29 +1072,32 @@ def release() -> None:
         _recorder = _NoopRecorder()
         _peer_pollers.clear()
         _configured = False
+        _generation += 1
     _stop_state(recorder, pollers)
 
 
 def shutdown() -> None:
     """Force process-wide shutdown (the atexit path)."""
-    global _recorder, _configured, _users
+    global _recorder, _configured, _users, _generation
     with _cfg_lock:
         recorder, pollers = _recorder, list(_peer_pollers)
         _recorder = _NoopRecorder()
         _peer_pollers.clear()
         _configured = False
+        _generation += 1
         _users = 0
     _stop_state(recorder, pollers)
 
 
 def _reset_for_test() -> None:
     """Test seam: reset without a network final-export side effect."""
-    global _recorder, _configured, _users
+    global _recorder, _configured, _users, _generation
     with _cfg_lock:
         recorder, pollers = _recorder, list(_peer_pollers)
         _recorder = _NoopRecorder()
         _peer_pollers.clear()
         _configured = False
+        _generation += 1
         _users = 0
     try:
         _stop_state(recorder, pollers, flush=False)

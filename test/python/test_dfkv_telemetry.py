@@ -6,7 +6,9 @@ stack, which needs the OTel SDK + a running Collector.)
 """
 import os
 import sys
+import threading
 import unittest
+import unittest.mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "..", "integration", "hicache"))  # <repo>/integration/hicache
@@ -261,6 +263,75 @@ class PeerLatencyTest(TelemetryTestBase):
         self.assertIsNone(first._thread)
         self.assertIsNone(second._thread)
         self.assertEqual(len(metrics._peer_pollers), 0)
+
+    def test_start_racing_last_stop_cannot_return_a_live_orphan(self):
+        original = metrics.PeerLatencyPoller
+        for stop_name in ("release", "shutdown"):
+            with self.subTest(stop=stop_name):
+                metrics._reset_for_test()
+                os.environ[config.ENV_METRICS_ENABLED] = "1"
+                metrics.configure({}, connector_type=config.TYPE_VLLM)
+                constructed = threading.Event()
+                enter_constructor = threading.Event()
+                snapshot_started = threading.Event()
+                finish_snapshot = threading.Event()
+                stopping = threading.Event()
+                stopped = threading.Event()
+                created = []
+                result = []
+
+                class BlockingPoller(original):
+                    def __init__(self, *args, **kwargs):
+                        super().__init__(*args, **kwargs)
+                        created.append(self)
+                        constructed.set()
+                        assert enter_constructor.wait(5)
+
+                def snapshot():
+                    snapshot_started.set()
+                    assert finish_snapshot.wait(5)
+                    return _SAMPLE_SNAPSHOT
+
+                def start():
+                    result.append(metrics.start_peer_latency_poller(snapshot, 60))
+
+                def stop():
+                    stopping.set()
+                    getattr(metrics, stop_name)()
+                    stopped.set()
+
+                starter = threading.Thread(target=start)
+                stopper = threading.Thread(target=stop)
+                try:
+                    with unittest.mock.patch.object(
+                            metrics, "PeerLatencyPoller", BlockingPoller):
+                        starter.start()
+                        self.assertTrue(constructed.wait(5))
+                        stopper.start()
+                        self.assertTrue(stopping.wait(5))
+                        enter_constructor.set()
+                        self.assertTrue(snapshot_started.wait(5))
+                        # release/shutdown must finish while the synchronous
+                        # snapshot is still blocked. The old start then added
+                        # and launched a new poller after that drain.
+                        self.assertTrue(stopped.wait(5))
+                        finish_snapshot.set()
+                        starter.join(5)
+                    self.assertFalse(starter.is_alive())
+                    self.assertFalse(stopper.is_alive())
+                    self.assertEqual(result, [None])
+                    self.assertEqual(len(created), 1)
+                    self.assertIsNone(created[0]._thread)
+                    self.assertEqual(len(metrics._peer_pollers), 0)
+                finally:
+                    enter_constructor.set()
+                    finish_snapshot.set()
+                    if starter.ident is not None:
+                        starter.join(5)
+                    if stopper.ident is not None:
+                        stopper.join(5)
+                    if created:
+                        created[0].stop()
 
     def test_parse_peer_latency(self):
         from dfkv_telemetry.metrics_push import parse_peer_latency

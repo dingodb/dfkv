@@ -1264,6 +1264,51 @@ st._self_cycle = st
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
 
+class BackgroundWorkerFork(unittest.TestCase):
+    @unittest.skipUnless(hasattr(os, "fork"), "requires fork")
+    def test_inherited_workers_do_not_wait_for_vanished_threads(self):
+        import signal
+        from dfkv_common.background import SnapshotPoller
+
+        for mode in ("worker", "poller"):
+            with self.subTest(mode=mode):
+                release = threading.Event()
+                worker = dfkv_hicache.ClientWorker(
+                    target=release.wait, name="fork-worker", daemon=True)
+                worker.start()
+                poller = SnapshotPoller("fork-poller", 60)
+                poller.start()
+                child = None
+                try:
+                    child = os.fork()
+                    if child == 0:
+                        status = 2
+                        try:
+                            # The unfixed Event.wait() hangs here forever.
+                            # SIGALRM bounds a failing child without leaving it
+                            # behind; the fixed checks return immediately.
+                            signal.alarm(3)
+                            result = (worker.wait_for_exit() if mode == "worker"
+                                      else poller.stop())
+                            status = 0 if result is False else 1
+                        except BaseException:
+                            import traceback
+                            traceback.print_exc()
+                        finally:
+                            os._exit(status)
+                    _, status = os.waitpid(child, 0)
+                    child = None
+                    self.assertEqual(os.waitstatus_to_exitcode(status), 0)
+                finally:
+                    if child is not None:
+                        os.kill(child, signal.SIGKILL)
+                        os.waitpid(child, 0)
+                    poller.stop()
+                    release.set()
+                    worker.join(2)
+                    self.assertFalse(worker.is_alive())
+
+
 class DpAttentionKeysAreShared(unittest.TestCase):
     """Under DP-attention SGLang hands the storage backend the attention-
     group-local TP rank and size (cache_controller: tp_rank = attn_tp_rank,

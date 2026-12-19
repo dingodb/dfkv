@@ -1,6 +1,7 @@
 """Background workers that borrow a connector's native client handle."""
 
 import logging
+import os
 import sys
 import threading
 import time
@@ -18,6 +19,7 @@ class ClientWorker(threading.Thread):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        self._pid = os.getpid()
         self._finished = threading.Event()
 
     def run(self):
@@ -34,6 +36,10 @@ class ClientWorker(threading.Thread):
                 self._finished.set()
 
     def wait_for_exit(self, timeout=None) -> bool:
+        # A fork child inherits this object, but not the thread itself. Its
+        # _finished Event can therefore never be set by the vanished worker.
+        if os.getpid() != self._pid:
+            return False
         # On CPython 3.11/3.12 an interrupted join can mark a running
         # thread stopped. Wait for the callback itself before joining.
         if sys.is_finalizing():
@@ -52,6 +58,7 @@ class SnapshotPoller:
     """Poll once at startup, then periodically until shutdown."""
 
     def __init__(self, name, interval_s):
+        self._pid = os.getpid()
         self._name = name
         self._interval = float(interval_s)
         self._stop = threading.Event()
@@ -90,6 +97,8 @@ class SnapshotPoller:
     def stop(self, timeout=2.0) -> bool:
         """Keep a live thread joinable when the caller cannot wait longer."""
         self.request_stop()
+        if os.getpid() != self._pid:
+            return False
         thread = self._thread
         if thread is None:
             return True
