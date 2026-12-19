@@ -101,12 +101,18 @@ class LogStoreTestPeer {
 
   static bool CleanerWaiting(LogStore& s) {
     std::lock_guard<std::mutex> lk(s.mu_);
-    return !s.switch_waiters_.empty() && s.switch_waiters_.front() == nullptr;
+    return s.cleaner_switch_waiting_;
+  }
+
+  // The cleaner's switch of a full relocation segment.
+  static bool CleanerSwitch(LogStore& s) {
+    LogStore::Lock lk(s.mu_);
+    return s.WaitForSwitchLocked(lk, nullptr);
   }
 
   // Simulate the interval after a sealer slot becomes available but before
-  // the cleaner at the front of the FIFO gets the mutex back.
-  static void SetCleanerTurn(LogStore& s, bool pending) {
+  // an earlier PUT at the front of the FIFO gets the mutex back.
+  static void SetEarlierTurn(LogStore& s, bool pending) {
     std::lock_guard<std::mutex> lk(s.mu_);
     if (pending) {
       s.switch_waiters_.push_back(nullptr);
@@ -289,17 +295,40 @@ TEST(LogStoreStage4, SealWaiterOnlyWaitingForItsTurnDoesNotCountAsQueueFull) {
   LogStore s(o);
   const std::string big(2u << 20, 'x');
   ASSERT_EQ(s.Cache(Key(0), big.data(), big.size()), Status::kOk);
-  LogStoreTestPeer::SetCleanerTurn(s, true);
+  LogStoreTestPeer::SetEarlierTurn(s, true);
   std::thread writer([&] {
     EXPECT_EQ(s.Cache(Key(1), big.data(), big.size()), Status::kOk);
   });
   EXPECT_TRUE(WaitUntil([&] { return LogStoreTestPeer::Waiting(s, 1); }));
   EXPECT_EQ(s.GetStats().sealer_queue, 0u);
-  LogStoreTestPeer::SetCleanerTurn(s, false);
+  LogStoreTestPeer::SetEarlierTurn(s, false);
   writer.join();
   EXPECT_EQ(s.GetStats().switch_turn_waits, 1u);
   EXPECT_EQ(s.GetStats().sealer_queue_waits, 0u);
   EXPECT_EQ(s.GetStats().sealer_queue_wait_us, 0u);
+  EXPECT_TRUE(s.Close());
+  fs::remove_all(dir);
+}
+
+// The cleaner has its own relocation segment: with room in the sealer
+// queue it switches at once, even while a PUT is waiting for its turn.
+TEST(LogStoreStage4, TheCleanerDoesNotWaitForAPutsTurn) {
+  const fs::path dir = TestDir("cleanerturn");
+  auto o = Quiet(dir);
+  o.preopen = false;
+  LogStore s(o);
+  LogStoreTestPeer::SetEarlierTurn(s, true);
+  std::atomic<bool> done{false};
+  bool ready = false;
+  std::thread cleaner([&] {
+    ready = LogStoreTestPeer::CleanerSwitch(s);
+    done = true;
+  });
+  EXPECT_TRUE(WaitUntil([&] { return done.load(); }));
+  LogStoreTestPeer::SetEarlierTurn(s, false);
+  cleaner.join();
+  EXPECT_TRUE(ready);
+  EXPECT_EQ(s.GetStats().switch_turn_waits, 0u);
   EXPECT_TRUE(s.Close());
   fs::remove_all(dir);
 }

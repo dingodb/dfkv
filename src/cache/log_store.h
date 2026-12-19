@@ -541,9 +541,10 @@ class LogStore : public StoreEngine {
   std::vector<uint32_t> free_;   // free segments, in the order they are taken
   std::deque<uint32_t> fifo_;    // sealed segments, oldest first (§7.2)
   std::deque<uint32_t> seal_queue_;
-  // FIFO for switches, including the cleaner (nullptr). A waiting PUT can
-  // leave anywhere in the list if it finds room or a REMOVE cancels it.
+  // FIFO for PUT switches. A waiting PUT can leave anywhere in the list if
+  // it finds room or a REMOVE cancels it. The cleaner does not take a turn.
   std::list<const PutState*> switch_waiters_;
+  bool cleaner_switch_waiting_ = false;  // waiting for room in seal_queue_
 
   mutable std::mutex mu_;
   std::condition_variable state_cv_;  // writers, sealer queue, free segments

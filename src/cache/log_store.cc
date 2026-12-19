@@ -1636,7 +1636,8 @@ bool LogStore::WaitForSwitchLocked(Lock& lk, const PutState* put) {
         seal_queue_.size() >= kSealerQueue)
       return Wait::kSealer;
     // The switch could proceed except for an earlier waiter.
-    if (!switch_waiters_.empty() && switch_waiters_.front() != put)
+    if (put != nullptr && !switch_waiters_.empty() &&
+        switch_waiters_.front() != put)
       return Wait::kTurn;
     return Wait::kReady;
   };
@@ -1645,7 +1646,17 @@ bool LogStore::WaitForSwitchLocked(Lock& lk, const PutState* put) {
 
   // Leave the segment open while waiting: another PUT may still fit, and
   // no unqueued kSealing segments can accumulate outside the bound (§6.3).
-  const auto me = switch_waiters_.insert(switch_waiters_.end(), put);
+  // Only PUTs take turns. The cleaner fills its own relocation segment and
+  // waits only for room in the sealer queue: queued behind PUT switches it
+  // would free segments more slowly and push PUTs into inline reclaim,
+  // which evicts instead of relocating.
+  const bool queued = put != nullptr;
+  std::list<const PutState*>::iterator me;
+  if (queued) {
+    me = switch_waiters_.insert(switch_waiters_.end(), put);
+  } else {
+    cleaner_switch_waiting_ = true;
+  }
   do {
     // Count one interval per continuous wait reason. A wakeup that
     // changes nothing leaves the timer and the FIFO position intact.
@@ -1669,6 +1680,10 @@ bool LogStore::WaitForSwitchLocked(Lock& lk, const PutState* put) {
       stats_.switch_turn_wait_us += MicrosSince(t0);
     }
   } while (reason != Wait::kReady && reason != Wait::kRetry);
+  if (!queued) {
+    cleaner_switch_waiting_ = false;
+    return reason == Wait::kReady;
+  }
   const bool head = me == switch_waiters_.begin();
   switch_waiters_.erase(me);
   // On kReady the caller still holds mu_ and notifies when it hands off
