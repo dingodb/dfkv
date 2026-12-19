@@ -104,6 +104,12 @@ class LogStoreTestPeer {
     return s.cleaner_switch_waiting_;
   }
 
+  static bool SwitchWaiting(LogStore& s, uint64_t id) {
+    std::lock_guard<std::mutex> lk(s.mu_);
+    return !s.switch_waiters_.empty() && s.switch_waiters_.front() != nullptr &&
+           s.switch_waiters_.front()->key == Key(id);
+  }
+
   // The cleaner's switch of a full relocation segment.
   static bool CleanerSwitch(LogStore& s) {
     LogStore::Lock lk(s.mu_);
@@ -314,10 +320,22 @@ TEST(LogStoreStage4, SealWaiterOnlyWaitingForItsTurnDoesNotCountAsQueueFull) {
 // queue it switches at once, even while a PUT is waiting for its turn.
 TEST(LogStoreStage4, TheCleanerDoesNotWaitForAPutsTurn) {
   const fs::path dir = TestDir("cleanerturn");
+  std::atomic<bool> opening{false}, release{false};
   auto o = Quiet(dir);
-  o.preopen = false;
+  o.crash_hook = [&](const char* point) {
+    if (std::strcmp(point, "preopen.before_header") != 0) return;
+    opening = true;
+    EXPECT_TRUE(WaitUntil([&] { return release.load(); }));
+  };
   LogStore s(o);
-  LogStoreTestPeer::SetEarlierTurn(s, true);
+  ASSERT_TRUE(WaitUntil([&] { return opening.load(); }));
+  const std::string big(2u << 20, 'x');
+  ASSERT_EQ(s.Cache(Key(0), big.data(), big.size()), Status::kOk);
+  Status put_result = Status::kIOError;
+  std::thread writer([&] {
+    put_result = s.Cache(Key(1), big.data(), big.size());
+  });
+  EXPECT_TRUE(WaitUntil([&] { return LogStoreTestPeer::SwitchWaiting(s, 1); }));
   std::atomic<bool> done{false};
   bool ready = false;
   std::thread cleaner([&] {
@@ -325,8 +343,10 @@ TEST(LogStoreStage4, TheCleanerDoesNotWaitForAPutsTurn) {
     done = true;
   });
   EXPECT_TRUE(WaitUntil([&] { return done.load(); }));
-  LogStoreTestPeer::SetEarlierTurn(s, false);
+  release = true;
+  writer.join();
   cleaner.join();
+  EXPECT_EQ(put_result, Status::kOk);
   EXPECT_TRUE(ready);
   EXPECT_EQ(s.GetStats().switch_turn_waits, 0u);
   EXPECT_TRUE(s.Close());

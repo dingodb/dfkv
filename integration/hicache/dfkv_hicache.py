@@ -67,6 +67,30 @@ from dfkv_telemetry import tracing as _tracing
 # ranks" line to be readable as a pair.
 _log = logging.getLogger(__name__)
 
+_hot_config_lock = threading.Lock()
+_hot_config_users = 0
+
+
+def _acquire_hot_config(cfg: dict, rank: int) -> None:
+    """Add one live backend to the process-wide hot-config watcher."""
+    global _hot_config_users
+    with _hot_config_lock:
+        if _hot_config_users == 0:
+            _hot_config.register("access_log", _access_log_apply_hot)
+            _hot_config.start(cfg, tp_rank=rank)
+        _hot_config_users += 1
+
+
+def _release_hot_config() -> None:
+    """Stop the watcher only after its last live backend has closed."""
+    global _hot_config_users
+    with _hot_config_lock:
+        if _hot_config_users <= 0:
+            raise RuntimeError("unbalanced HiCache hot-config release")
+        _hot_config_users -= 1
+        if _hot_config_users == 0:
+            _hot_config.stop()
+
 
 def _gpu_load_fence_enabled() -> bool:
     return os.environ.get("DFKV_GPU_LOAD_FENCE", "1") == "1"
@@ -264,19 +288,35 @@ def _discover_hybrid_full_attn_layers(cfg: dict, num_hidden_layers: int) -> Opti
         raise RuntimeError(
             f"pp_share_boundaries ends at {num_hidden_layers}, but "
             f"{config_path} states num_hidden_layers={cfg_layers}")
-    # Kimi config.json stores 1-indexed layer numbers in full_attn_layers / kda_layers.
-    full_ids = tuple(sorted(int(x) - 1 for x in raw_full))
-    if any(l < 0 or l >= num_hidden_layers for l in full_ids):
-        raise RuntimeError(
-            f"invalid full_attn_layers in {config_path}: {raw_full!r}")
     raw_kda = lin_cfg.get("kda_layers")
-    if raw_kda:
-        kda_ids = tuple(sorted(int(x) - 1 for x in raw_kda))
-        if set(full_ids) & set(kda_ids) or len(full_ids) + len(kda_ids) != num_hidden_layers:
-            raise RuntimeError(
-                f"{config_path} full_attn_layers ({len(full_ids)}) and "
-                f"kda_layers ({len(kda_ids)}) do not partition {num_hidden_layers} layers")
-    return full_ids
+    if (not isinstance(raw_full, (list, tuple))
+            or not isinstance(raw_kda, (list, tuple)) or not raw_kda
+            or any(isinstance(x, bool) or not isinstance(x, int)
+                   for x in tuple(raw_full) + tuple(raw_kda))):
+        raise RuntimeError(
+            f"cannot infer the layer-number base in {config_path}: "
+            "full_attn_layers and kda_layers must both be integer lists; "
+            "pass pp_share_full_attn_layers explicitly")
+
+    def partitions_layers(full_ids, kda_ids) -> bool:
+        return (len(full_ids) + len(kda_ids) == num_hidden_layers
+                and set(full_ids) | set(kda_ids) == set(range(num_hidden_layers)))
+
+    # Kimi writes 1-based ids, GLM5Next writes 0-based ids. A complete,
+    # disjoint partition identifies the convention without a model-name
+    # special case. Missing, overlapping, duplicated or out-of-range lists
+    # fit neither convention (and cannot fit both), so fail closed.
+    zero_based = partitions_layers(raw_full, raw_kda)
+    one_based = partitions_layers(
+        tuple(x - 1 for x in raw_full), tuple(x - 1 for x in raw_kda))
+    if zero_based == one_based:
+        raise RuntimeError(
+            f"cannot unambiguously infer full_attn_layers in {config_path}: "
+            f"full_attn_layers/kda_layers must partition range({num_hidden_layers}) "
+            "in exactly one of 0-based or 1-based numbering; pass "
+            "pp_share_full_attn_layers explicitly (0-based)")
+    full_ids = raw_full if zero_based else tuple(x - 1 for x in raw_full)
+    return tuple(sorted(full_ids))
 
 
 def _normalize_dtype_token(value) -> str:
@@ -383,10 +423,14 @@ class _MambaBouncePool:
         self._per_ckpt_bytes = max(64, (int(per_ckpt_bytes) + 63) & ~63)
         slots = max(1, int(slots))
         max_ckpts_per_slab = max(1, int(max_ckpts_per_slab))
-        budget = max(
-            self._per_ckpt_bytes,
-            int(max_total_bytes if max_total_bytes is not None else self.DEFAULT_MAX_TOTAL_BYTES),
-        )
+        budget = int(
+            max_total_bytes if max_total_bytes is not None
+            else self.DEFAULT_MAX_TOTAL_BYTES)
+        if self._per_ckpt_bytes > budget:
+            raise ValueError(
+                f"Mamba bounce per-checkpoint buffer {self._per_ckpt_bytes} B "
+                f"exceeds the {budget} B hard cap; reduce the canonical layer/"
+                "head-group object size instead of exceeding the bounce-pool limit")
         slots = max(1, min(slots, budget // self._per_ckpt_bytes))
         ckpts_per_slab = max(
             1, min(max_ckpts_per_slab, budget // (slots * self._per_ckpt_bytes))
@@ -1274,6 +1318,7 @@ class DfkvHiCache(HiCacheStorage):
     _retain_tls = threading.local()
     _pending_retain = None
     _closed = False
+    _hot_config_acquired = False
     _renew_thread = None
 
     # DCP L3 admission. SGLang builds that gate HiCache L3 under DCP accept a
@@ -1286,6 +1331,21 @@ class DfkvHiCache(HiCacheStorage):
 
     def __init__(self, storage_config: HiCacheStorageConfig, kwargs: Optional[dict] = None):
         self._renew_lock = threading.Lock()
+        self._closed = False
+        self._hot_config_acquired = False
+        try:
+            self._initialize(storage_config, kwargs)
+        except Exception:
+            # A failed constructor must not retain a watcher user or any
+            # native/telemetry resource acquired before the failure.
+            try:
+                self.close()
+            except Exception:
+                _log.exception("dfkv: failed to clean up partial HiCache initialization")
+            raise
+
+    def _initialize(self, storage_config: HiCacheStorageConfig,
+                    kwargs: Optional[dict] = None) -> None:
         cfg = (kwargs or {}) or (getattr(storage_config, "extra_config", None) or {})
         self.cfg = cfg
         # Enforce the zero-copy deploy contract. SGLang's cache_controller only
@@ -1442,8 +1502,8 @@ class DfkvHiCache(HiCacheStorage):
         # Hot-reload: a background watcher lets ops flip access_log (and future
         # observability knobs) live via a control file — no SGLang restart. Only
         # zero-correctness-impact knobs are hot; structural/native knobs are not.
-        _hot_config.register("access_log", _access_log_apply_hot)
-        _hot_config.start(cfg, tp_rank=self.tp_rank)
+        _acquire_hot_config(cfg, self.tp_rank)
+        self._hot_config_acquired = True
         self._alog_tag = (
             f"r{self.tp_rank}-p{self.physical_rank}"
             if self.physical_rank is not None
@@ -1778,8 +1838,10 @@ class DfkvHiCache(HiCacheStorage):
 
     def _finish_close(self) -> None:
         self._poller = self._peer_lat_poller = None
-        with contextlib.suppress(Exception):
-            _hot_config.stop()
+        if getattr(self, "_hot_config_acquired", False):
+            self._hot_config_acquired = False
+            with contextlib.suppress(Exception):
+                _release_hot_config()
         with contextlib.suppress(Exception):
             if self._replay_trace:
                 self._replay_trace.close()
@@ -1961,6 +2023,7 @@ class DfkvHiCache(HiCacheStorage):
         (a device-only sidecar, the draft, a host-only side pool) is tagged
         by that one in both forms.
         """
+        self._validate_mamba_ssm_dtype(name, pool)
         if not getattr(self, "_bind_runtime_layout", False):
             return
         attr = "_device_layout_facts" if device else "_host_layout_facts"
@@ -2032,6 +2095,22 @@ class DfkvHiCache(HiCacheStorage):
                 f"(logical page {logical} under decode CP), extra_config "
                 f"page_size is {declared}; set it to the SGLang --page-size")
 
+    def _validate_mamba_ssm_dtype(self, name: str, pool) -> None:
+        """Check an explicit SSM dtype against every registered Mamba pool."""
+        declared = (getattr(self, "cfg", None) or {}).get("mamba_ssm_dtype")
+        if declared is None or not hasattr(pool, "conv_state_elem_sizes"):
+            return
+        actual_raw = getattr(pool, "temporal_dtype", None)
+        actual = _normalize_dtype_token(actual_raw)
+        if not actual:
+            raise RuntimeError(
+                f"mamba_ssm_dtype is configured, but Mamba pool {name!r} "
+                "does not expose temporal_dtype")
+        if _normalize_dtype_token(declared) != actual:
+            raise RuntimeError(
+                f"mamba_ssm_dtype mismatch: extra_config declares {declared!r}, "
+                f"but pool {name!r} has temporal_dtype={actual_raw!r}")
+
     def _pp_share_layout_extra(self, name: str, pool) -> tuple:
         """Extra layout-fingerprint facts under hybrid pp_share_boundaries so
         kv_cache_dtype, mamba_ssm_dtype, head-group width, and page_size can
@@ -2043,11 +2122,6 @@ class DfkvHiCache(HiCacheStorage):
         if hasattr(pool, "conv_state_elem_sizes"):
             t_dtype = _normalize_dtype_token(getattr(pool, "temporal_dtype", ""))
             c_dtype = _normalize_dtype_token(getattr(pool, "conv_dtype", ""))
-            declared_ssm = cfg.get("mamba_ssm_dtype")
-            if declared_ssm is not None and t_dtype and _normalize_dtype_token(declared_ssm) != t_dtype:
-                raise RuntimeError(
-                    f"mamba_ssm_dtype mismatch: extra_config declares {declared_ssm!r}, "
-                    f"but pool {name!r} has temporal_dtype={getattr(pool, 'temporal_dtype', None)!r}")
             return (
                 ("temporal_dtype", t_dtype),
                 ("conv_dtype", c_dtype),
@@ -2089,19 +2163,24 @@ class DfkvHiCache(HiCacheStorage):
             return
         if getattr(self, "transport_mode", None) != "rdma" or not seg_sizes:
             return
-        if name not in ("kv", "__default__", "mamba"):
+        if name not in ("kv", "__default__", "mamba", "indexer"):
             return
         try:
             min_block = int(os.environ.get("DFKV_RDMA_CONNECTION_MIN_BLOCK_BYTES", "262144"))
         except ValueError:
             return
         smallest = min(seg_sizes)
-        if smallest < min_block:
+        if 0 < smallest < min_block:
+            # Native ConnectionBound rounds max(actual object bytes, this
+            # floor) up to a power of two. The floor power of two no greater
+            # than the object therefore avoids an oversized connection class.
+            recommended = 1 << (smallest.bit_length() - 1)
             _log.warning(
                 "dfkv: pp_share_boundaries pool=%r segmented object size %d B < "
                 "DFKV_RDMA_CONNECTION_MIN_BLOCK_BYTES=%d B; set "
-                "DFKV_RDMA_CONNECTION_MIN_BLOCK_BYTES=65536 to keep RDMA zero-copy active",
-                name, smallest, min_block)
+                "DFKV_RDMA_CONNECTION_MIN_BLOCK_BYTES=%d for this object size "
+                "to avoid an oversized RDMA connection class",
+                name, smallest, min_block, recommended)
 
     def register_mem_pool_host(self, mem_pool_host):
         # SGLang registers the hybrid stack's anchor pool here
@@ -3025,10 +3104,16 @@ class DfkvHiCache(HiCacheStorage):
                 f"pp_share_boundaries: invalid mamba TP coordinate "
                 f"{eff_tp_rank}/{eff_tp_size}")
         total_heads = local_heads * eff_tp_size
-        if total_heads % hg != 0 or local_heads % hg != 0:
+        if local_heads % hg != 0:
             raise RuntimeError(
                 f"pp_share_boundaries: mamba pool {name!r} local_heads={local_heads} "
-                f"(total={total_heads}) is incompatible with pp_share_mamba_hg={hg}")
+                f"is not a multiple of pp_share_mamba_hg={hg}; partial head-group "
+                "objects spanning ranks are unsupported. Choose one hg that divides "
+                "every rank's local head count (for 96 heads at TP8/TP4/TP2, use 12)")
+        if total_heads % hg != 0:
+            raise RuntimeError(
+                f"pp_share_boundaries: mamba pool {name!r} total_heads={total_heads} "
+                f"is not a multiple of pp_share_mamba_hg={hg}")
         num_hg = total_heads // hg
         groups_per_rank = local_heads // hg
         hg_indices = tuple(

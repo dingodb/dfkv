@@ -575,7 +575,7 @@ class EngineImpl final : public Engine {
           if (mr == nullptr) mr = ibv_reg_dmabuf_mr(r.pd, offset, len, ptr, dmabuf_fd, base_access);
         }
       }
-      if (mr == nullptr) {
+      if (mr == nullptr && region->cuda.is_device) {
         // Device memory the NIC can only reach through the runtime's host
         // mapping (Kunlun P800): register that mapping, addressed by the
         // device pointer so work requests and peers keep using it.

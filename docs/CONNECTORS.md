@@ -179,7 +179,11 @@ B_connection_dynamic = depth_class × S_data
 
 同一 peer/rail 的 idle pool 选择最小可满足 class；没有才建新 QP。pool 满时，
 较小返回连接可替换最大的 idle QP。偶发大对象因此只放大自己的连接，不放大所有
-rank/process 的常驻连接。
+rank/process 的常驻连接。HiCache 在 `pp_share_boundaries` 下会检查主 KV、Mamba 和
+DSA indexer 的实际切段大小；小于当前 minimum class 时，告警给出可直接设置的
+`DFKV_RDMA_CONNECTION_MIN_BLOCK_BYTES=<N>`。`N` 是不大于该对象的最大 2 次幂，
+例如 40000 B 对应 `32768`；这不是固定的 64 KiB 建议，大对象仍按自身实际大小向上取
+connection class。
 
 动态 GET 的连接只需要 minimum-class resident receive slot；直接 GET 的
 数据缓冲按请求容量从 server receive pool 申请。超阈 PUT 的 resident class
@@ -659,15 +663,24 @@ stage 层区间存放，PP 规模不同（PP1/PP2/PP4）的实例层区间不同
 - 混合线性注意力模型（KDA/Mamba，如 Kimi-K3.1）：全注意力层号取自模型 `config.json`
   的 `linear_attn_config.full_attn_layers`（extra_config 给 `model_path`，或直接写
   `pp_share_full_attn_layers`，0 起的全局层号），本 stage 的绝对层区间按
-  `SGLANG_PP_LAYER_PARTITION` 计算。主 KV 与 indexer 按段内全注意力层切分；Mamba/KDA
-  状态池按段内 KDA 层切分，再按 `pp_share_mamba_hg`（必填，规范头组宽度，Kimi-K3.1
-  为 24）拆成头组对象，所以 TP 不同的实例也共享。本 rank 头数等于头组宽度时原地切分；
-  大于时经一块预分配、预注册的中转缓冲拷贝（每 rank 不超过 128 MiB，不随负载增长），
-  30 s 内取不到中转缓冲的那批 Mamba 页按失败返回。
+  `SGLANG_PP_LAYER_PARTITION` 计算。Kimi 的 `full_attn_layers`/`kda_layers` 是 1 起，
+  GLM5Next 是 0 起；连接器要求两列表在且仅在一种编号下完整、互不重叠地分割
+  `range(num_hidden_layers)`，据此转换，不按模型名猜测。列表缺失、重叠或无法唯一判定
+  时拒绝启动，须显式提供 0 起的 `pp_share_full_attn_layers`。主 KV 与 indexer 按段内
+  全注意力层切分；Mamba/KDA 状态池按段内 KDA 层切分，再按 `pp_share_mamba_hg`
+  （必填，规范头组宽度）拆成头组对象，所以 TP 不同的实例也共享。同一 tenant 的所有
+  实例必须用同一个 hg，且 hg 必须整除每种 TP 下每 rank 的本地头数；不实现跨 rank 的
+  部分头组对象。例如全模型 96 头时，TP8/TP4/TP2 各有 12/24/48 头，统一选 `hg=12`
+  可生成同一组 canonical key；`hg=24` 会在 TP8 明确拒绝启动（仅 TP4/TP2 部署可用 24）。
+  本 rank 头数等于头组宽度时原地切分；大于时经预分配、预注册的中转缓冲拷贝，每 rank
+  硬上限 128 MiB、不随负载增长。单个 checkpoint 所需中转空间超过上限会明确初始化失败，
+  不会调高预算静默突破；30 s 内取不到中转缓冲的那批 Mamba 页按失败返回。
 - 混合模型的命名空间额外包含 extra_config 的 `mamba_ssm_dtype`，布局指纹包含
-  `kv_cache_dtype`、`page_size` 与头组宽度；共享 tenant 的实例须配置一致。启用后与
-  启用前的对象互不可读，缓存冷启动一次；非混合模型，以及既未配置
-  `pp_share_boundaries` 也未写 `mamba_ssm_dtype` 的混合模型部署，key 不变。
+  `kv_cache_dtype`、`page_size` 与头组宽度；共享 tenant 的实例须配置一致。只要显式写了
+  `mamba_ssm_dtype`，即使未开 `pp_share_boundaries`，注册 Mamba pool 时也会与实际
+  `temporal_dtype` 校验，不一致即拒绝。启用后与启用前的对象互不可读，缓存冷启动一次；
+  非混合模型，以及既未配置 `pp_share_boundaries` 也未写 `mamba_ssm_dtype` 的混合模型
+  部署，namespace、key 与布局指纹不变。
 - Prefill CP（`pcp_size>1`、`prefill_cp_storage_layout=replicated`）只支持 SGLang 的
   CP-TP 组共享（`enable_cp_tp_group_sharing`：CP 组即 TP 组，各 rank 的头组互不重叠，
   都写）。SGLang 未报告该值时可在 extra_config 写 `cp_tp_group_sharing`；与 SGLang

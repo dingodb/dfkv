@@ -4,6 +4,7 @@ import asyncio
 import ctypes
 import os
 import sys
+import threading
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
@@ -310,3 +311,90 @@ def test_batch_set_still_ships_readonly_source_via_copy_fallback():
     client._h = 0xBEEF
     assert client._batch_set_blocking(keys, [memoryview(payload)]) == (
         True, [True])
+
+
+def _close_test_client(monkeypatch, events):
+    class FakeLib:
+        def dfkv_close(self, _handle):
+            events.append("close")
+
+    class FakeExecutor:
+        def shutdown(self, wait=True):
+            pass
+
+    client = object.__new__(DfkvNativeClient)
+    client._lib = FakeLib()
+    client._h = 1
+    client._closed = False
+    client._sync_cv = threading.Condition()
+    client._sync_inflight = 0
+    client._ping_probe = None
+    client._executor = client._write_executor = FakeExecutor()
+    client._exists_executor = FakeExecutor()
+    client._telemetry_acquired = False
+    monkeypatch.setattr(client_module._hot_config, "stop", lambda: None)
+    return client
+
+
+def test_close_waits_for_a_peer_snapshot_beyond_the_poller_timeout(monkeypatch):
+    from dfkv_common.background import SnapshotPoller
+
+    events = []
+    reading, release = threading.Event(), threading.Event()
+
+    class BlockingPoller(SnapshotPoller):
+        def poll_once(self):
+            if threading.current_thread() is threading.main_thread():
+                return
+            events.append("snapshot")
+            reading.set()
+            assert release.wait(5)
+            events.append("snapshot-complete")
+
+    poller = BlockingPoller("slow-native-snapshot", 0.01)
+    client = _close_test_client(monkeypatch, events)
+    client._peer_lat_poller = poller
+    poller.start()
+    worker = poller._thread
+    closer = threading.Thread(target=client.close)
+    try:
+        assert reading.wait(2)
+        closer.start()
+        # SnapshotPoller.stop() used to return False after two seconds, but
+        # native close ignored that and freed the borrowed handle anyway.
+        closer.join(2.2)
+        assert closer.is_alive()
+        assert events == ["snapshot"]
+    finally:
+        release.set()
+        closer.join(5)
+        worker.join(5)
+    assert not closer.is_alive() and not worker.is_alive()
+    assert events == ["snapshot", "snapshot-complete", "close"]
+
+
+def test_close_inside_peer_snapshot_defers_native_close_until_return(monkeypatch):
+    from dfkv_common.background import SnapshotPoller
+
+    events = []
+    holder = {}
+
+    class ClosingPoller(SnapshotPoller):
+        def poll_once(self):
+            if threading.current_thread() is threading.main_thread():
+                return
+            holder["client"].close()
+            events.append("snapshot-complete")
+
+    poller = ClosingPoller("closing-native-snapshot", 0.01)
+    client = _close_test_client(monkeypatch, events)
+    client._peer_lat_poller = poller
+    holder["client"] = client
+    poller.start()
+    worker = poller._thread
+    worker.join(5)
+    assert not worker.is_alive(), "close deadlocked waiting for its own worker"
+    assert events == ["snapshot-complete", "close"]
+    assert client._closed
+    client.close()
+    assert events == ["snapshot-complete", "close"]

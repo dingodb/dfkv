@@ -747,6 +747,12 @@ class DfkvNativeClient:
         except BaseException as exc:  # noqa: BLE001 - handed to the waiter
             probe.set_exception(exc)
 
+    def _close_after_peer(self) -> None:
+        # ClientWorker invokes on_exit only after the polling loop (and hence
+        # the snapshot callback that requested close) has returned.
+        self._peer_lat_poller = None
+        self.close()
+
     def close(self) -> None:
         if self._closed:
             return
@@ -754,12 +760,19 @@ class DfkvNativeClient:
             _hot_config.stop()
         except Exception:  # pragma: no cover
             pass
-        try:
-            if getattr(self, "_peer_lat_poller", None):
-                self._peer_lat_poller.stop()
-                self._peer_lat_poller = None
-        except Exception:  # pragma: no cover
-            pass
+        poller = getattr(self, "_peer_lat_poller", None)
+        if poller is not None:
+            poller.request_stop()
+            if poller.is_current_thread():
+                # A thread cannot join itself. Finish closing from on_exit,
+                # after the callback has stopped borrowing the native handle.
+                poller._thread.on_exit = self._close_after_peer
+                return
+            if not poller.stop(timeout=None):
+                # Interpreter teardown or a fork child cannot wait for this
+                # worker. Its native handle must remain open in that case.
+                return
+            self._peer_lat_poller = None
         with access_log("native.close", lambda: ""):
             with self._sync_cv:
                 self._closed = True

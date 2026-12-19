@@ -136,23 +136,37 @@ bool QueryCudaPointer(uint64_t ptr, CudaPointerInfo* out) {
 }
 
 uint64_t RuntimeHostMapping(uint64_t ptr) {
-  // cudaPointerAttributes since CUDA 11: type, device, devicePointer, hostPointer.
+  // The four fields are the common CUDA 11/12 prefix. CUDA 13.0 appends
+  // reserved[8] (64 bytes). CUDA 13.5 instead appends an aligned 8-byte union,
+  // reserved[7] and unused: 72 bytes. Cover both with the full 96-byte object.
   struct Attributes {
     int type;
     int device;
     void* device_pointer;
     void* host_pointer;
+    long extended[9];
   };
   using GetAttributes = int (*)(Attributes*, const void*);
-  static const GetAttributes get = []() -> GetAttributes {
-    for (const char* name :
-         {"libcudart.so.11.0", "libcudart.so.12", "libcudart.so.13", "libcudart.so"}) {
-      void* h = dlopen(name, RTLD_LAZY | RTLD_NOLOAD);
-      if (h == nullptr) continue;
-      if (void* f = dlsym(h, "cudaPointerGetAttributes")) return reinterpret_cast<GetAttributes>(f);
+  static std::mutex mu;
+  static GetAttributes cached = nullptr;
+  GetAttributes get = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(mu);
+    if (cached == nullptr) {
+      // A framework may load its runtime after our first probe. Cache only a
+      // resolved symbol; a NOLOAD miss must remain retryable.
+      for (const char* name :
+           {"libcudart.so.11.0", "libcudart.so.12", "libcudart.so.13", "libcudart.so"}) {
+        void* h = dlopen(name, RTLD_LAZY | RTLD_NOLOAD);
+        if (h == nullptr) continue;
+        if (void* f = dlsym(h, "cudaPointerGetAttributes")) {
+          cached = reinterpret_cast<GetAttributes>(f);
+          break;
+        }
+      }
     }
-    return nullptr;
-  }();
+    get = cached;
+  }
   if (get == nullptr) return 0;
   Attributes a{};
   constexpr int kDeviceMemory = 2;

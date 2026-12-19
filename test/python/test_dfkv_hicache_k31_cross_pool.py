@@ -340,13 +340,154 @@ class ReviewFixesCoreTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "unsupported and was removed"):
                 dfkv_hicache._validate_extra_config({bad_key: 1})
 
-    # --- _warn_rdma_min_block_bytes tolerates a missing transport_mode ---
+    # --- Process-wide hot config follows live backend references ---
+
+    def _reset_hot_config_users(self):
+        dfkv_hicache._hot_config_users = 0
+        self.addCleanup(setattr, dfkv_hicache, "_hot_config_users", 0)
+
+    def test_hot_config_stops_only_after_last_close(self):
+        self._reset_hot_config_users()
+        with patch.object(dfkv_hicache._hot_config, "register") as register, \
+             patch.object(dfkv_hicache._hot_config, "start") as start, \
+             patch.object(dfkv_hicache._hot_config, "stop") as stop:
+            first = _make_stub_backend()
+            second = _make_stub_backend()
+            for st in (first, second):
+                dfkv_hicache._acquire_hot_config(st.cfg, st.tp_rank)
+                st._hot_config_acquired = True
+            self.assertEqual(dfkv_hicache._hot_config_users, 2)
+            self.assertEqual(register.call_count, 1)
+            self.assertEqual(start.call_count, 1)
+
+            first.close()
+            first.close()  # repeated close must not release another user
+            self.assertEqual(dfkv_hicache._hot_config_users, 1)
+            stop.assert_not_called()
+
+            second.close()
+            second.close()
+            self.assertEqual(dfkv_hicache._hot_config_users, 0)
+            self.assertEqual(stop.call_count, 1)
+
+    def test_hot_config_released_when_later_initialization_fails(self):
+        self._reset_hot_config_users()
+        cfg = {
+            "interface_v1": 1,
+            "members": "127.0.0.1:9000",
+            "model_revision": "rev",
+        }
+        sc = HiCacheStorageConfig(
+            tp_rank=0, tp_size=1, is_mla_model=True,
+            model_name="model", extra_config=cfg,
+        )
+        with patch.object(dfkv_hicache, "_probe_parallel_context", return_value=(None, None)), \
+             patch.object(dfkv_hicache, "_configure_access_log"), \
+             patch.object(dfkv_hicache._hot_config, "register"), \
+             patch.object(dfkv_hicache._hot_config, "start") as start, \
+             patch.object(dfkv_hicache._hot_config, "stop") as stop, \
+             patch.object(dfkv_hicache, "_Metrics", side_effect=RuntimeError("init failed")):
+            with self.assertRaisesRegex(RuntimeError, "init failed"):
+                dfkv_hicache.DfkvHiCache(sc, cfg)
+        self.assertEqual(start.call_count, 1)
+        self.assertEqual(stop.call_count, 1)
+        self.assertEqual(dfkv_hicache._hot_config_users, 0)
+
+    def test_hot_config_start_failure_does_not_acquire_user(self):
+        self._reset_hot_config_users()
+        cfg = {
+            "interface_v1": 1,
+            "members": "127.0.0.1:9000",
+            "model_revision": "rev",
+        }
+        sc = HiCacheStorageConfig(
+            tp_rank=0, tp_size=1, is_mla_model=True,
+            model_name="model", extra_config=cfg,
+        )
+        with patch.object(dfkv_hicache, "_probe_parallel_context", return_value=(None, None)), \
+             patch.object(dfkv_hicache, "_configure_access_log"), \
+             patch.object(dfkv_hicache._hot_config, "register"), \
+             patch.object(dfkv_hicache._hot_config, "start", side_effect=RuntimeError("watch failed")), \
+             patch.object(dfkv_hicache._hot_config, "stop") as stop:
+            with self.assertRaisesRegex(RuntimeError, "watch failed"):
+                dfkv_hicache.DfkvHiCache(sc, cfg)
+        stop.assert_not_called()
+        self.assertEqual(dfkv_hicache._hot_config_users, 0)
+
+    # --- config.json layer numbering must be identified, not guessed ---
+
+    def test_config_layer_lists_support_kimi_and_glm5next(self):
+        cases = (
+            ("kimi-1-based", [x + 1 for x in MINI_FULL_ATTN],
+             [x + 1 for x in MINI_KDA]),
+            ("glm5next-0-based", MINI_FULL_ATTN, MINI_KDA),
+        )
+        for name, full, kda in cases:
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as td:
+                with open(os.path.join(td, "config.json"), "w") as fh:
+                    json.dump({"text_config": {
+                        "num_hidden_layers": 16,
+                        "linear_attn_config": {
+                            "full_attn_layers": full,
+                            "kda_layers": kda,
+                        },
+                    }}, fh)
+                found = dfkv_hicache._discover_hybrid_full_attn_layers(
+                    {"model_path": td}, 16)
+                self.assertEqual(found, tuple(MINI_FULL_ATTN))
+
+    def test_config_layer_lists_fail_closed_when_base_is_ambiguous(self):
+        with tempfile.TemporaryDirectory() as td:
+            with open(os.path.join(td, "config.json"), "w") as fh:
+                json.dump({
+                    "num_hidden_layers": 4,
+                    "linear_attn_config": {
+                        "full_attn_layers": [1, 3],
+                        "kda_layers": [2],
+                    },
+                }, fh)
+            with self.assertRaisesRegex(
+                    RuntimeError, "pp_share_full_attn_layers explicitly"):
+                dfkv_hicache._discover_hybrid_full_attn_layers(
+                    {"model_path": td}, 4)
+
+    # --- Explicit Mamba dtype is checked even without pp_share ---
+
+    def test_mamba_dtype_validation_and_default_facts_without_pp_share(self):
+        pool = FakeMetaOnlyMambaPool(num_mamba_layers=3, local_heads=24)
+        pool.temporal_dtype = "float32"
+        baseline = _make_stub_backend(edges=None, full_attn=None)
+        baseline._note_pool_layout("mamba", pool)
+        matching = _make_stub_backend(
+            edges=None, full_attn=None, cfg_extra={"mamba_ssm_dtype": "fp32"})
+        matching._note_pool_layout("mamba", pool)
+        self.assertEqual(matching._host_layout_facts["mamba"],
+                         baseline._host_layout_facts["mamba"])
+
+        mismatch = _make_stub_backend(
+            edges=None, full_attn=None, cfg_extra={"mamba_ssm_dtype": "bfloat16"})
+        with self.assertRaisesRegex(RuntimeError, "mamba_ssm_dtype mismatch"):
+            mismatch._note_pool_layout("mamba", pool)
+
+    def test_bounce_pool_rejects_checkpoint_over_hard_cap(self):
+        cap = dfkv_hicache._MambaBouncePool.DEFAULT_MAX_TOTAL_BYTES
+        with self.assertRaisesRegex(ValueError, "hard cap"):
+            dfkv_hicache._MambaBouncePool(cap + 1)
+        with self.assertRaisesRegex(ValueError, "hard cap"):
+            dfkv_hicache._MambaBouncePool(8192, max_total_bytes=4096)
+
+    # --- RDMA small-object warnings cover indexer and use its real size ---
 
     def test_warn_rdma_min_block_bytes_uses_transport_mode(self):
         st = _make_stub_backend(transport_mode="rdma")
         with self.assertLogs(dfkv_hicache._log, level="WARNING") as cm:
             st._warn_rdma_min_block_bytes("kv", [65536])
+            st._warn_rdma_min_block_bytes("indexer", [40000])
         self.assertTrue(any("DFKV_RDMA_CONNECTION_MIN_BLOCK_BYTES" in m for m in cm.output))
+        self.assertTrue(any(
+            "pool='indexer'" in m
+            and "DFKV_RDMA_CONNECTION_MIN_BLOCK_BYTES=32768" in m
+            for m in cm.output))
 
         # Non-RDMA or missing attribute must not warn or raise AttributeError
         st_tcp = _make_stub_backend(transport_mode="tcp")
@@ -452,6 +593,45 @@ class ReviewFixesCoreTest(unittest.TestCase):
             self.assertTrue(is_hyb1 and is_hyb2)
             self.assertNotEqual(ns_fp32, ns_bf16)
 
+    def test_hybrid_default_namespace_matches_2523(self):
+        with tempfile.TemporaryDirectory() as td:
+            with open(os.path.join(td, "config.json"), "w") as fh:
+                json.dump({
+                    "num_hidden_layers": 16,
+                    "linear_attn_config": {
+                        "full_attn_layers": [x + 1 for x in MINI_FULL_ATTN],
+                        "kda_layers": [x + 1 for x in MINI_KDA],
+                    },
+                }, fh)
+            cfg = {
+                "interface_v1": 1,
+                "members": "127.0.0.1:9000",
+                "model_revision": "k31-rev",
+                "model_path": td,
+                "tenant_id": "t0",
+                "page_size": 64,
+                "kv_cache_dtype": "bfloat16",
+            }
+            sc = HiCacheStorageConfig(
+                tp_rank=0, tp_size=4, pp_rank=0, pp_size=1,
+                is_mla_model=True, model_name="kimi-k31", extra_config=cfg,
+            )
+            namespace, is_hybrid = self._compute_namespace(cfg, sc)
+            self.assertTrue(is_hybrid)
+            self.assertEqual(namespace, canonical_namespace(
+                "kimi-k31",
+                SGLANG_HICACHE_V3,
+                tenant_id="t0",
+                model_revision="k31-rev",
+                dtype="bfloat16",
+                block_tokens=64,
+                layout_fields={
+                    "page_size": 64,
+                    "dtype": "bfloat16",
+                    "key_schema": KEY_SCHEMA_V3,
+                },
+            ))
+
     # --- Explicit pp_share_mamba_hg, no slot_state_device_tensors, no dead hook ---
 
     def test_missing_pp_share_mamba_hg_raises_value_error(self):
@@ -468,6 +648,47 @@ class ReviewFixesCoreTest(unittest.TestCase):
         )
         with self.assertRaisesRegex(ValueError, "requires explicit pp_share_mamba_hg"):
             self._compute_namespace(cfg, sc)
+
+    def test_tp8_decode_12_heads_shares_canonical_keys_with_tp4_tp2(self):
+        tenant_keys = []
+        with patch.object(dfkv_hicache, "_MambaBouncePool", return_value=SimpleNamespace(
+            num_slabs=4, slot_bytes=4096, total_bytes=16384, active_mrs=0
+        )):
+            for tp_size in (8, 4, 2):
+                all_keys = set()
+                all_groups = []
+                for tp_rank in range(tp_size):
+                    st = _make_stub_backend(
+                        tp_rank=tp_rank, tp_size=tp_size,
+                        pp_rank=0, pp_size=4, mamba_hg=12,
+                        bind_runtime_layout=False,
+                    )
+                    st._pool_component_names["mamba"] = ("temporal", "conv0")
+                    st._pool_replicated["mamba"] = False
+                    pool = FakeMetaOnlyMambaPool(
+                        num_mamba_layers=3, local_heads=96 // tp_size)
+                    st._note_pp_share_mamba_pool(
+                        "mamba", pool, ["temporal", "conv0"])
+                    meta = st._pp_share_mamba_meta["mamba"]
+                    self.assertEqual(meta["num_hg"], 8)
+                    all_groups.extend(meta["hg_indices"])
+                    all_keys.update(st._pool_keys("mamba", "page-decode"))
+                self.assertEqual(sorted(all_groups), list(range(8)))
+                self.assertEqual(len(all_keys), 8 * 2)  # 8 groups x temporal/conv0
+                tenant_keys.append(all_keys)
+        self.assertEqual(tenant_keys[0], tenant_keys[1])
+        self.assertEqual(tenant_keys[0], tenant_keys[2])
+
+        st = _make_stub_backend(
+            tp_rank=0, tp_size=8, pp_rank=0, pp_size=4,
+            mamba_hg=24, bind_runtime_layout=False,
+        )
+        with self.assertRaisesRegex(
+                RuntimeError, "partial head-group objects spanning ranks"):
+            st._note_pp_share_mamba_pool(
+                "mamba", FakeMetaOnlyMambaPool(
+                    num_mamba_layers=3, local_heads=12),
+                ["temporal", "conv0"])
 
     def test_slot_state_device_tensors_rejected(self):
         st = _make_stub_backend(tp_rank=0, tp_size=4, pp_rank=0, pp_size=4)
