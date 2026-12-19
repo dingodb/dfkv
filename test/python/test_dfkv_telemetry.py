@@ -234,9 +234,9 @@ class PeerLatencyTest(TelemetryTestBase):
 
         def snapshot():
             # Another connector can start during the first synchronous read.
-            active = metrics._peer_poller
-            assert active is not None
-            self.addCleanup(active.stop)
+            active = list(metrics._peer_pollers)
+            assert len(active) == 1
+            self.addCleanup(active[0].stop)
             other.append(metrics.start_peer_latency_poller(lambda: _SAMPLE_SNAPSHOT, 0))
             return _SAMPLE_SNAPSHOT
 
@@ -244,6 +244,23 @@ class PeerLatencyTest(TelemetryTestBase):
         assert first is not None
         self.assertIsNot(first, other[0])
         self.assertIs(first._get_text, snapshot)
+
+    def test_last_release_stops_every_poller_of_the_recorder(self):
+        os.environ[config.ENV_METRICS_ENABLED] = "1"
+        metrics.configure({}, connector_type=config.TYPE_VLLM)
+        metrics.configure({}, connector_type=config.TYPE_VLLM)
+        first = metrics.start_peer_latency_poller(lambda: _SAMPLE_SNAPSHOT, 60)
+        second = metrics.start_peer_latency_poller(lambda: _SAMPLE_SNAPSHOT, 60)
+        self.addCleanup(first.stop)
+        self.addCleanup(second.stop)
+        self.assertEqual(set(metrics._peer_pollers), {first, second})
+        metrics.release()  # another connector still uses the recorder
+        self.assertIsNotNone(first._thread)
+        self.assertIsNotNone(second._thread)
+        metrics.release()
+        self.assertIsNone(first._thread)
+        self.assertIsNone(second._thread)
+        self.assertEqual(len(metrics._peer_pollers), 0)
 
     def test_parse_peer_latency(self):
         from dfkv_telemetry.metrics_push import parse_peer_latency

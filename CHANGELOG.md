@@ -20,6 +20,10 @@
   statistics callbacks. Shutdown waits for in-flight client and peer
   snapshots before releasing the native handle, even after a stop timeout.
 
+- With several connectors in one process, the last telemetry release (or
+  interpreter shutdown) now stops every peer-latency poller still feeding
+  the recorder, not only the most recently started one.
+
 - HiCache releases idle renewal and statistics workers when the connector
   is collected. After draining foreground requests, callers can also use
   `close()` to wait for background I/O before freeing the native client.
