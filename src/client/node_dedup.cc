@@ -70,14 +70,14 @@ uint32_t Pow2AtLeast(uint32_t v) {
 struct NodeDedup::Slot {
   std::atomic<uint64_t> gen;
   std::atomic<uint32_t> state;
-  uint32_t len;                        // payload byte count (attribute, not identity)
-  uint64_t key_hi;
-  uint64_t key_lo;
-  uint32_t kind;                       // Kind: data vs exist namespace
+  std::atomic<uint32_t> len;           // payload byte count (attribute, not identity)
+  std::atomic<uint64_t> key_hi;
+  std::atomic<uint64_t> key_lo;
+  std::atomic<uint32_t> kind;          // Kind: data vs exist namespace
   std::atomic<uint32_t> publisher;     // kFenceablePublisher or 0
   std::atomic<uint64_t> fetch_start_ms;
-  uint64_t payload_off;                // absolute offset into the arena
-  uint64_t alloc_seq;                  // arena cursor value at allocation (lap check)
+  std::atomic<uint64_t> payload_off;   // absolute offset into the arena
+  std::atomic<uint64_t> alloc_seq;     // arena cursor value at allocation (lap check)
   // exactly 64 B (cache line / cross-process ABI)
 };
 
@@ -213,8 +213,9 @@ NodeDedup::Slot* NodeDedup::Find(const BlockKey& key, Kind kind) const {
   for (int probe = 0; probe < 8; ++probe, idx = (idx + 1) & mask) {
     Slot& s = slots_[idx];
     if (s.state.load(std::memory_order_acquire) == kStateEmpty) continue;
-    if (s.key_hi == key.digest_hi && s.key_lo == key.digest_lo &&
-        s.kind == static_cast<uint32_t>(kind))
+    if (s.key_hi.load(std::memory_order_relaxed) == key.digest_hi &&
+        s.key_lo.load(std::memory_order_relaxed) == key.digest_lo &&
+        s.kind.load(std::memory_order_relaxed) == static_cast<uint32_t>(kind))
       return &s;
   }
   return nullptr;
@@ -259,12 +260,12 @@ NodeDedup::Slot* NodeDedup::Reserve(const BlockKey& key, Kind kind) {
     // ClaimImpl / Invalidate cannot take over or clear the slot before
     // fetch_start_ms and identity fields are published.
     s.gen.fetch_add(1, std::memory_order_acq_rel);  // -> odd
-    s.key_hi = key.digest_hi;
-    s.key_lo = key.digest_lo;
-    s.kind = static_cast<uint32_t>(kind);
-    s.len = 0;
-    s.payload_off = 0;
-    s.alloc_seq = 0;
+    s.key_hi.store(key.digest_hi, std::memory_order_relaxed);
+    s.key_lo.store(key.digest_lo, std::memory_order_relaxed);
+    s.kind.store(static_cast<uint32_t>(kind), std::memory_order_relaxed);
+    s.len.store(0, std::memory_order_relaxed);
+    s.payload_off.store(0, std::memory_order_relaxed);
+    s.alloc_seq.store(0, std::memory_order_relaxed);
     s.fetch_start_ms.store(now, std::memory_order_relaxed);
     s.gen.fetch_add(1, std::memory_order_release);  // -> even, coherent
     s.state.store(kStateFetching, std::memory_order_release);
@@ -276,8 +277,9 @@ NodeDedup::Slot* NodeDedup::Reserve(const BlockKey& key, Kind kind) {
 // Read in READY, where payload_off, alloc_seq and len are not written (they
 // change only after a claim has swapped the state away from READY).
 bool NodeDedup::Lapped(const Slot& s) const {
-  return hdr_->alloc_cursor.load(std::memory_order_acquire) - s.alloc_seq >
-         arena_bytes_ - s.len;
+  return hdr_->alloc_cursor.load(std::memory_order_acquire) -
+             s.alloc_seq.load(std::memory_order_relaxed) >
+         arena_bytes_ - s.len.load(std::memory_order_relaxed);
 }
 
 bool NodeDedup::CopyOut(Slot* s, const BlockKey& key, Kind kind, size_t cap,
@@ -289,10 +291,11 @@ bool NodeDedup::CopyOut(Slot* s, const BlockKey& key, Kind kind, size_t cap,
   // may have been recycled for another key since. Identity is rewritten only
   // under an odd generation, so reading it between the two generation checks
   // ties the bytes copied below to the key they are returned for.
-  if (s->key_hi != key.digest_hi || s->key_lo != key.digest_lo ||
-      s->kind != static_cast<uint32_t>(kind))
+  if (s->key_hi.load(std::memory_order_relaxed) != key.digest_hi ||
+      s->key_lo.load(std::memory_order_relaxed) != key.digest_lo ||
+      s->kind.load(std::memory_order_relaxed) != static_cast<uint32_t>(kind))
     return false;
-  const size_t n = s->len;
+  const size_t n = s->len.load(std::memory_order_relaxed);
   if ((strict_n != kAnyLen && n != strict_n) || n > cap) {
     // Another process published this key with a length this reader does not
     // expect: the two disagree about what the key holds. Dedup rests on one
@@ -306,8 +309,8 @@ bool NodeDedup::CopyOut(Slot* s, const BlockKey& key, Kind kind, size_t cap,
                          strict_n != kAnyLen ? strict_n : cap);
     return false;
   }
-  const uint64_t off = s->payload_off;
-  const uint64_t seq = s->alloc_seq;
+  const uint64_t off = s->payload_off.load(std::memory_order_relaxed);
+  const uint64_t seq = s->alloc_seq.load(std::memory_order_relaxed);
   if (off + n > arena_bytes_) return false;  // torn metadata: bail
   // Lap check BEFORE the copy: if the ring cursor has advanced more than one
   // lap past this allocation, the payload bytes may already be overwritten.
@@ -479,8 +482,9 @@ bool NodeDedup::LockOwned(Slot* s, const BlockKey& key, Kind kind,
   // the lock is then on that claim. Nothing moves the generation while the
   // slot is PUBLISHING, so this comparison settles it.
   if (!dedup_token::SameGen(token, s->gen.load(std::memory_order_acquire)) ||
-      s->key_hi != key.digest_hi || s->key_lo != key.digest_lo ||
-      s->kind != static_cast<uint32_t>(kind)) {
+      s->key_hi.load(std::memory_order_relaxed) != key.digest_hi ||
+      s->key_lo.load(std::memory_order_relaxed) != key.digest_lo ||
+      s->kind.load(std::memory_order_relaxed) != static_cast<uint32_t>(kind)) {
     s->state.store(kStateFetching, std::memory_order_release);
     return false;
   }
@@ -578,9 +582,9 @@ void NodeDedup::PublishFinish(const PublishHold& hold, const char* data,
   if (!s->gen.compare_exchange_strong(g, hold.gen + 1,
                                       std::memory_order_acq_rel))
     return;
-  s->len = static_cast<uint32_t>(n);
-  s->payload_off = off;
-  s->alloc_seq = seq;
+  s->len.store(static_cast<uint32_t>(n), std::memory_order_relaxed);
+  s->payload_off.store(off, std::memory_order_relaxed);
+  s->alloc_seq.store(seq, std::memory_order_relaxed);
   s->fetch_start_ms.store(NowMs(), std::memory_order_relaxed);
   s->publisher.store(0, std::memory_order_release);
   s->gen.fetch_add(1, std::memory_order_release);
@@ -624,8 +628,9 @@ void NodeDedup::InvalidateKind(const BlockKey& key, Kind kind) {
     for (;;) {
       uint32_t st = s.state.load(std::memory_order_acquire);
       if (st == kStateEmpty) break;
-      if (s.key_hi != key.digest_hi || s.key_lo != key.digest_lo ||
-          s.kind != static_cast<uint32_t>(kind))
+      if (s.key_hi.load(std::memory_order_relaxed) != key.digest_hi ||
+          s.key_lo.load(std::memory_order_relaxed) != key.digest_lo ||
+          s.kind.load(std::memory_order_relaxed) != static_cast<uint32_t>(kind))
         break;
       if (st == kStatePublishing) {
         // What is being published is from before this invalidation. A
