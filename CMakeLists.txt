@@ -329,7 +329,7 @@ if(DFKV_BUILD_TESTS)
   if(PYTHON3)
     add_test(NAME python_plugin
       COMMAND ${PYTHON3} -m unittest test_dfkv_identity test_dfkv_hicache
-              test_dfkv_hicache_pp_share
+              test_dfkv_hicache_pp_share test_dfkv_hicache_writer_selection
       WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/test/python)
     set_tests_properties(python_plugin PROPERTIES
       ENVIRONMENT "DFKV_BUILD=${CMAKE_BINARY_DIR};DFKV_LIB=${CMAKE_BINARY_DIR}/libdfkv.so;DFKV_SLAB_WRITE=buffered;PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/integration/common/src")
@@ -476,6 +476,7 @@ if(DFKV_BUILD_TESTS)
       COMMAND ${PYTHON3} -m unittest test_dfkv_hot_config
               test_connector_access_log_hot test_dfkv_hicache_dcp
               test_dfkv_hicache_io_contract test_dfkv_hicache_k31_cross_pool
+              test_dfkv_hicache_writer_lifecycle
       WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/test/python)
     set_tests_properties(python_hicache_helpers PROPERTIES
       ENVIRONMENT "PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/integration/common/src")
