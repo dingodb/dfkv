@@ -2,6 +2,45 @@
 
 ## Unreleased
 
+## 2.54.0 — 2026-12-20
+
+- Log-structured engine (fix): `DropCorruptLocked` now checks record location
+  in addition to generation so a CRC mismatch on an old segment after
+  concurrent relocation does not drop the healthy relocated copy without a
+  shadow.
+- Server & RDMA (fix): `KvNodeServer::Shutdown` now calls `RamTier::BeginDrain`
+  before draining dirty objects and records drain timeouts; `ProcessRetain`
+  re-checks RAM dirty state after parking to avoid orphaned pending retains;
+  `DiskCacheGroup` returns `kIOError` instead of `kInvalid` when routing fails;
+  `RdmaServer::Serve` pauses `finish_sync_waiting` while a deferred `LOCAL_INV`
+  release is active (`FPR3` + memory windows); `MdsServer` and
+  `MetricsHttpServer` shut down active sockets under `conn_mu_`.
+- Client, dedup, transport & xfer (fix): `dedup_segment` fails dead-creator
+  takeover when `SizeAndBack` fails even if mapped and retries `AttachOnce` on
+  `ENOENT`; `~GpuNodeDedup` binds the CUDA primary context before releasing
+  VRAM/IPC resources; `KVClient` guards `sts` bounds in direct routed gets and
+  stops background pollers before `CloseReroute`; `~EngineImpl` releases
+  retained CUDA primary contexts; `TcpTransport::RangeInto` validates buffers
+  before dialing; `http_client` rejects non-hex chunk sizes, fails on EOF read
+  errors, and retries `EINTR`.
+- vLLM connector (fix): `load_request_sync` synchronizes the CUDA stream before
+  inline GPUDirect RDMA loads even when `request_level_loads=False`; preempted
+  and stale terminal receive states are discarded/replaced so same-step resumed
+  loads are not skipped and falsely reported complete; `scheduler.py` clamps
+  `token_len` using `_hash_block_size`.
+- HiCache connector (fix): support non-replicated TP-sharded MLA
+  (`rank_replicated=False`) with rank-specific keys, layout confirmation, and
+  fail-closed validation (YFXM31-45421); probe and renew all SG groups for
+  multi-chunk device-direct sidecars in `batch_exists_v2`; treat
+  `draft_indexer` as draft in retention; harden hot-config watcher acquisition
+  and concurrent `close()` draining.
+- Telemetry, LMCache & SGLang PD (fix): allow explicit HTTP
+  `DFKV_TRACE_OTLP_ENDPOINT` to override generic
+  `OTEL_EXPORTER_OTLP_PROTOCOL=grpc`; clean up event loop and eventfds on
+  `DfkvL2Adapter.__init__` failure; close native handle if
+  `dfkv_xfer_session_id` fails. Cache keys (except opt-in non-replicated MLA),
+  wire protocols, and on-disk formats are unchanged.
+
 ## 2.53.1 — 2026-12-20
 
 - Peer transfer (fix): size the runtime pointer-attribute storage for the
