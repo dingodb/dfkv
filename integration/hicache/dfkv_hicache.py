@@ -2741,6 +2741,11 @@ class DfkvHiCache(HiCacheStorage):
     @_pool_registration
     def register_mem_pool_device(self, mem_pool_device):
         """Register the primary GPU KV pool; bypass makes every MR required."""
+        if self._tp_sharded_mla:
+            # Non-replicated MLA is host-only (supports_device_transfer() is
+            # always False). Skip GPU MR registration so a device-side failure
+            # cannot poison an otherwise valid host backend.
+            return
         from sglang.srt.mem_cache.device_page_meta import device_pool_regions
 
         with access_log("register_mem_pool_device",
@@ -2930,13 +2935,7 @@ class DfkvHiCache(HiCacheStorage):
                 f"registered {registered} draft indexer region(s)"
                 if registered else "no draft indexer buffer registered")
 
-    @_device_io
-    def _draft_sidecar_device_set(self, keys, device_indices):
-        """Best-effort device-direct SG put of the DSA draft's indexer sidecar (the
-        `draft_indexer` namespace), or None when no draft sidecar is registered (a
-        dense/non-DSA draft). Failure returns [False]*n so the caller marks those
-        draft pages unstored — the read gates coherence, so a page never serves a
-        latent without its matching indexer."""
+    def _draft_sidecar_device_set_impl(self, keys, device_indices):
         name = getattr(self, "_draft_sidecar_name", None)
         if not name:
             return None
@@ -2947,9 +2946,15 @@ class DfkvHiCache(HiCacheStorage):
             return [False] * len(keys)
 
     @_device_io
-    def _draft_sidecar_device_get(self, keys, device_indices):
-        """Read twin of _draft_sidecar_device_set: RDMA the DSA draft indexer straight
-        into its GPU buffer, or None when no draft sidecar is registered."""
+    def _draft_sidecar_device_set(self, keys, device_indices):
+        """Best-effort device-direct SG put of the DSA draft's indexer sidecar (the
+        `draft_indexer` namespace), or None when no draft sidecar is registered (a
+        dense/non-DSA draft). Failure returns [False]*n so the caller marks those
+        draft pages unstored — the read gates coherence, so a page never serves a
+        latent without its matching indexer."""
+        return self._draft_sidecar_device_set_impl(keys, device_indices)
+
+    def _draft_sidecar_device_get_impl(self, keys, device_indices):
         name = getattr(self, "_draft_sidecar_name", None)
         if not name:
             return None
@@ -2958,6 +2963,12 @@ class DfkvHiCache(HiCacheStorage):
             return res
         except Exception:
             return [False] * len(keys)
+
+    @_device_io
+    def _draft_sidecar_device_get(self, keys, device_indices):
+        """Read twin of _draft_sidecar_device_set: RDMA the DSA draft indexer straight
+        into its GPU buffer, or None when no draft sidecar is registered."""
+        return self._draft_sidecar_device_get_impl(keys, device_indices)
 
 
     # --- canonical pool-key schema -----------------------------------------
@@ -5235,7 +5246,7 @@ class DfkvHiCache(HiCacheStorage):
                 r.result += f" retry_ok={recovered}"
             # DSA-draft: also store the draft indexer sidecar device-direct so the
             # loaded draft page is coherent (latent + indexer). None => dense draft.
-            side = self._draft_sidecar_device_set(keys, device_indices)
+            side = self._draft_sidecar_device_set_impl(keys, device_indices)
             if side is not None:
                 res = [res[i] and side[i] for i in range(n)]
                 r.result += f" +indexer {sum(side)}/{n}"
@@ -5267,7 +5278,7 @@ class DfkvHiCache(HiCacheStorage):
             r.result = f"hits={sum(res)}/{n} (draft device-direct)"
             # DSA-draft: a page is a coherent draft hit only if its indexer sidecar
             # also read back in full. None => dense draft (no sidecar).
-            side = self._draft_sidecar_device_get(keys, device_indices)
+            side = self._draft_sidecar_device_get_impl(keys, device_indices)
             if side is not None:
                 res = [res[i] and side[i] for i in range(n)]
                 r.result += f" +indexer {sum(side)}/{n}"
@@ -5546,8 +5557,7 @@ class DfkvHiCache(HiCacheStorage):
             r.result = "found" if found else "not_found"
             return found
 
-    @_storage_io
-    def set(self, key, value=None, target_location=None, target_sizes=None) -> bool:
+    def _set_one(self, key, value=None) -> bool:
         nbytes = 0
         self._require_single_object_page("set")
         sk = self._keys(key)[0]
@@ -5580,7 +5590,10 @@ class DfkvHiCache(HiCacheStorage):
             return ok
 
     @_storage_io
-    def get(self, key, target_location=None, target_sizes=None):
+    def set(self, key, value=None, target_location=None, target_sizes=None) -> bool:
+        return self._set_one(key, value)
+
+    def _get_one(self, key, target_location=None):
         """Read a generic host page using the exact binary object key."""
         nbytes = 0
         self._require_single_object_page("get")
@@ -5604,6 +5617,11 @@ class DfkvHiCache(HiCacheStorage):
             return target_location if rc == 1 else None
 
     @_storage_io
+    def get(self, key, target_location=None, target_sizes=None):
+        """Read a generic host page using the exact binary object key."""
+        return self._get_one(key, target_location)
+
+    @_storage_io
     def batch_set(self, keys, values=None, target_locations=None, target_sizes=None) -> bool:
         n = len(keys)
         with access_log("batch_set", lambda: f"{self._alog_tag} {n} keys") as r:
@@ -5612,7 +5630,7 @@ class DfkvHiCache(HiCacheStorage):
                 return False
             # list (not short-circuiting all()) so every key is attempted and the
             # logged count is accurate; controller treats the bool as all-or-nothing.
-            oks = [self.set(k, v) for k, v in zip(keys, values)]
+            oks = [self._set_one(k, v) for k, v in zip(keys, values)]
             r.result = f"ok {sum(oks)}/{n}"
             return all(oks)
 
@@ -5623,6 +5641,6 @@ class DfkvHiCache(HiCacheStorage):
             if target_locations is None:
                 r.result = "miss no_targets"
                 return [None] * n
-            res = [self.get(k, t) for k, t in zip(keys, target_locations)]
+            res = [self._get_one(k, t) for k, t in zip(keys, target_locations)]
             r.result = f"hits={sum(1 for x in res if x is not None)}/{n}"
             return res

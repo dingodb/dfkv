@@ -257,6 +257,40 @@ class WriterLifetime(unittest.TestCase):
         self.lib.dfkv_close.assert_called_once()
         self.assertEqual(other.batch_exists(["page"]), 0)
 
+    def test_register_mem_pool_device_is_noop_for_sharded_mla(self):
+        st = self._open()
+        with patch.object(st, "_register_device_regions",
+                          side_effect=RuntimeError("gpu mr failed")) as reg:
+            st.register_mem_pool_device(object())
+        reg.assert_not_called()
+        self.assertIsNone(getattr(st, "mem_pool_device", None))
+        self.assertEqual(st.batch_exists(["page"]), 0)
+
+    def test_batch_set_drains_cleanly_on_concurrent_close(self):
+        st = self._open()
+        first_put, release = threading.Event(), threading.Event()
+        calls = []
+
+        def fake_put(*args):
+            calls.append(args)
+            if len(calls) == 1:
+                first_put.set()
+                self.assertTrue(release.wait(5))
+            return 0
+
+        self.lib.dfkv_put = Mock(side_effect=fake_put)
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            fut = executor.submit(st.batch_set, ["k1", "k2"], [b"aaaa", b"bbbb"])
+            try:
+                self.assertTrue(first_put.wait(3))
+                st.close()
+                self.lib.dfkv_close.assert_not_called()
+            finally:
+                release.set()
+            self.assertTrue(fut.result(timeout=3))
+        self.assertEqual(len(calls), 2)
+        self.lib.dfkv_close.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()
