@@ -2086,11 +2086,12 @@ void KVClient::StopClientRegistration() {
 }
 
 KVClient::~KVClient() {
-  // Stage C: the episode-end cleanup of a clean close (nothing with C off).
-  CloseReroute();
   StopProbe();
   StopClientRegistration();
   StopMdsDiscovery();
+  // Stage C: the episode-end cleanup of a clean close (nothing with C off).
+  // Runs after StopMdsDiscovery so TickReroute cannot race with fanout_cleanup_.
+  CloseReroute();
 }
 
 // Every operation reports here what its statuses say about the node it was
@@ -3695,8 +3696,9 @@ std::vector<bool> KVClient::BatchGetDirectRouted(
       ReportPeer(node, sts);
       for (size_t m = 0; m < idx.size(); ++m) {
         if (st) st[idx[m]] = ReadItemStatusAt(sts, value_lens, m, n, true);
-        retry[idx[m]] = TransientReadMiss(sts[m]);
-        if (sts[m] == Status::kOk && m < value_lens.size() &&
+        const Status item_st = m < sts.size() ? sts[m] : Status::kIOError;
+        retry[idx[m]] = TransientReadMiss(item_st);
+        if (item_st == Status::kOk && m < value_lens.size() &&
             value_lens[m] == n) {
           hit[idx[m]] = 1;
           if (on_hit) on_hit(idx[m]);
@@ -3934,8 +3936,9 @@ std::vector<bool> KVClient::BatchGetAutoDirectRouted(
     ReportPeer(node, sts);
     for (size_t m = 0; m < idx.size(); ++m) {
       if (st) st[idx[m]] = ReadItemStatusAt(sts, value_lens, m, cap, false);
-      retry[idx[m]] = TransientReadMiss(sts[m]);
-      if (sts[m] != Status::kOk || m >= value_lens.size() ||
+      const Status item_st = m < sts.size() ? sts[m] : Status::kIOError;
+      retry[idx[m]] = TransientReadMiss(item_st);
+      if (item_st != Status::kOk || m >= value_lens.size() ||
           value_lens[m] > cap)
         continue;
       lens[idx[m]] = static_cast<size_t>(value_lens[m]);

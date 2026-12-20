@@ -119,6 +119,7 @@ class DfkvTransferEngine:
         self._handle = ctypes.c_void_p(handle)
         buf = ctypes.create_string_buffer(256)
         if self._lib.dfkv_xfer_session_id(self._handle, buf, len(buf)) < 0:
+            self.close()
             raise RuntimeError("dfkv transfer engine has no session id")
         self.session_id = buf.value.decode()
         logger.info(

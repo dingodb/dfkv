@@ -589,6 +589,10 @@ class RamTier {
     return ack_to_durable_latency_.Render(
         "dfkv_ram_ack_to_durable_latency_seconds", labels);
   }
+  void BeginDrain();
+  void NoteShutdownDrainTimeout() {
+    shutdown_drain_timeouts_.fetch_add(1, std::memory_order_relaxed);
+  }
   bool WaitForDrain(std::chrono::milliseconds timeout);
   uint64_t ShutdownDrainTimeouts() const {
     return shutdown_drain_timeouts_.load(std::memory_order_relaxed);

@@ -144,7 +144,10 @@ void* AttachOnce(const std::string& name, const Layout& l, const char* tag,
   }
   if (errno != EEXIST) return nullptr;
   fd = ::shm_open(name.c_str(), O_RDWR, 0600);
-  if (fd < 0) return nullptr;
+  if (fd < 0) {
+    if (errno == ENOENT) *retry = true;
+    return nullptr;
+  }
   const size_t naming = l.creator_off + sizeof(uint32_t);
   void* base = nullptr;
   for (int spin = 0; spin <= kInitWaitMs && !base; ++spin) {
@@ -191,8 +194,9 @@ void* AttachOnce(const std::string& name, const Layout& l, const char* tag,
   }
   const int rc = SizeAndBack(fd, l.len);
   if (rc == 0 && !base) base = Map(fd, l.len);
-  if (!base) ::close(fd);
-  if (!base) {
+  if (rc != 0 || !base) {
+    if (base) ::munmap(base, l.len);
+    ::close(fd);
     DFKV_LOG_INFO(prefix + "cannot finish the segment its dead creator left (" +
                   std::to_string(rc) + "), running without");
     return nullptr;

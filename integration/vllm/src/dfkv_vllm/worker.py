@@ -1738,13 +1738,19 @@ class KVCacheStoreRecvingThread(KVTransferThread):
         with self._stop_lock:
             if self._accepting:
                 with self._request_states_lock:
-                    if request.req_id in self._request_states:
-                        logger.warning(
-                            "%s ignored duplicate request %s",
-                            self.name,
-                            request.req_id,
-                        )
-                        return False
+                    existing = self._request_states.get(request.req_id)
+                    if existing is not None:
+                        if existing.phase != "terminal":
+                            logger.warning(
+                                "%s ignored duplicate request %s",
+                                self.name,
+                                request.req_id,
+                            )
+                            return False
+                        with self.done_task_lock:
+                            self.finished_requests.discard(request.req_id)
+                            self._failed_requests.discard(request.req_id)
+                        self._request_states.pop(request.req_id, None)
                     state = _ReceiveRequestState(request=request)
                     self._request_states[request.req_id] = state
                     try:
@@ -1817,6 +1823,20 @@ class KVCacheStoreRecvingThread(KVTransferThread):
         if wait:
             for completion in wait_events:
                 completion.wait()
+
+    def discard_terminal_requests(
+        self,
+        req_ids: set[str] | list[str] | tuple[str, ...],
+    ) -> None:
+        """Drop terminal receive states so a same-step resumed load is not shadowed."""
+        with self._request_states_lock:
+            with self.done_task_lock:
+                for req_id in req_ids:
+                    state = self._request_states.get(req_id)
+                    if state is not None and state.phase == "terminal":
+                        self._request_states.pop(req_id, None)
+                        self.finished_requests.discard(req_id)
+                        self._failed_requests.discard(req_id)
 
     def _terminalize_locked(
         self,
@@ -1992,12 +2012,20 @@ class KVCacheStoreRecvingThread(KVTransferThread):
     def load_request_sync(self, request: ReqMeta) -> None:
         """Load on the model thread; parked requests report outcomes later."""
         if not self.request_level_loads:
+            if self._cuda_device is not None:
+                torch.cuda.synchronize(self._cuda_device)
             self._handle_request(request)
             return
         with self._stop_lock:
             with self._request_states_lock:
-                if request.req_id in self._request_states:
-                    return
+                existing = self._request_states.get(request.req_id)
+                if existing is not None:
+                    if existing.phase != "terminal":
+                        return
+                    with self.done_task_lock:
+                        self.finished_requests.discard(request.req_id)
+                        self._failed_requests.discard(request.req_id)
+                    self._request_states.pop(request.req_id, None)
                 state = _ReceiveRequestState(request=request, phase="active")
                 self._request_states[request.req_id] = state
                 if not self._accepting:
@@ -3082,6 +3110,9 @@ class DfkvStoreWorker:
                 metadata.preempted_req_ids,
                 wait=True,
                 fail_closed=False,
+            )
+            self.kv_recv_thread.discard_terminal_requests(
+                metadata.preempted_req_ids
             )
         send_thread = self.kv_send_thread
         if send_thread is None:

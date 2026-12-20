@@ -1149,6 +1149,29 @@ class OtlpTracesTest(unittest.TestCase):
         self.assertIn("resourceSpans", body)
         self.assertEqual(exp.buffered(), 0)      # drained after flush
 
+    def test_explicit_trace_http_endpoint_overrides_generic_grpc_protocol(self):
+        tracing._reset_for_test()
+        os.environ[config.ENV_TRACING_ENABLED] = "1"
+        os.environ[config.ENV_OTLP_PROTOCOL] = "grpc"
+        os.environ[config.ENV_OTLP_ENDPOINT] = "http://collector:4317"
+        os.environ[config.ENV_TRACE_OTLP_ENDPOINT] = "http://collector:4318"
+        try:
+            tracing.configure({}, connector_type=config.TYPE_HICACHE, tp_rank=0)
+            self.assertTrue(tracing.is_enabled())
+        finally:
+            tracing._reset_for_test()
+
+    def test_explicit_trace_grpc_port_still_disabled(self):
+        tracing._reset_for_test()
+        os.environ[config.ENV_TRACING_ENABLED] = "1"
+        os.environ[config.ENV_TRACE_OTLP_ENDPOINT] = "http://collector:4317"
+        try:
+            with self.assertWarnsRegex(RuntimeWarning, "OTLP/HTTP"):
+                tracing.configure({}, connector_type=config.TYPE_HICACHE, tp_rank=0)
+            self.assertFalse(tracing.is_enabled())
+        finally:
+            tracing._reset_for_test()
+
 
 class RequiredConfigValidationTest(unittest.TestCase):
     """Startup validation of required connector config (isolation identity +

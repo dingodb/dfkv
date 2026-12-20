@@ -636,6 +636,7 @@ bool KvNodeServer::Shutdown(std::chrono::steady_clock::time_point started) {
 
   if (ram_) {
     stage = Clock::now();
+    ram_->BeginDrain();
     const uint64_t timeout_seconds = shutdown_drain_timeout_s_;
     // The flushers have been writing since `started`: stopping the request
     // paths waits for PUTs that are parked until their value is on disk.
@@ -648,6 +649,7 @@ bool KvNodeServer::Shutdown(std::chrono::steady_clock::time_point started) {
       const auto now = Clock::now();
       if (now >= deadline) {
         drained = false;
+        ram_->NoteShutdownDrainTimeout();
         break;
       }
       if (now >= next_progress) {
@@ -1823,14 +1825,27 @@ Status KvNodeServer::ProcessRetain(const BlockKey& prefix_key, uint64_t count,
             code = static_cast<uint8_t>(SlabAllocator::RetainCode::kDenied);
           }
         }
-        // Landed between the disk's miss and the park: no flush will apply
-        // the parked SET any more. Take it back and apply it here, unless the
-        // flush took it first (then it was applied there).
+        // Landed, removed, or dropped between the disk's miss and the park:
+        // no flush will apply the parked SET any more. Take it back and apply
+        // it if the value is now on disk, or drop the orphaned entry.
         if (code ==
-                static_cast<uint8_t>(SlabAllocator::RetainCode::kProtectedNew) &&
-            group_.IsCached(key)) {
-          const int applied = ApplyPendingRetain(key, /*flushed=*/true);
-          if (applied >= 0) code = static_cast<uint8_t>(applied);
+            static_cast<uint8_t>(SlabAllocator::RetainCode::kProtectedNew)) {
+          if (group_.IsCached(key)) {
+            const int applied = ApplyPendingRetain(key, /*flushed=*/true);
+            if (applied >= 0) code = static_cast<uint8_t>(applied);
+          } else {
+            size_t after_len = 0;
+            bool after_dirty = false;
+            if (!ram_->Lookup(key, &after_len, &after_dirty) || !after_dirty) {
+              const bool landed = group_.IsCached(key);
+              const int applied = ApplyPendingRetain(key, /*flushed=*/landed);
+              if (landed) {
+                if (applied >= 0) code = static_cast<uint8_t>(applied);
+              } else {
+                code = static_cast<uint8_t>(SlabAllocator::RetainCode::kMiss);
+              }
+            }
+          }
         }
       }
     }

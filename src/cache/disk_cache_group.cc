@@ -1263,7 +1263,7 @@ RetentionStats DiskCacheGroup::RetentionStats() const {
 
 Status DiskCacheGroup::Lookup(const BlockKey& key, ValueMetadata* out) const {
   StoreEngine* d = Route(key);
-  if (d == nullptr) return Status::kInvalid;
+  if (d == nullptr) return Status::kIOError;
   return d->Lookup(key, out);
 }
 
@@ -1272,7 +1272,7 @@ Status DiskCacheGroup::CacheDirect(const BlockKey& key, char* data, size_t len,
                                    size_t cap) {
   if (len == 0 || data == nullptr) return Status::kInvalid;
   StoreEngine* d = Route(key);
-  if (d == nullptr) return Status::kInvalid;
+  if (d == nullptr) return Status::kIOError;
   if (!TenantLimited(key.tenant_hash))
     return d->CacheDirect(key, data, len, cap);
   std::lock_guard<std::mutex> tenant_lock(
@@ -1293,7 +1293,7 @@ Status DiskCacheGroup::Range(const BlockKey& key, uint64_t offset,
                              uint64_t length, std::string* out,
                              size_t* value_len) {
   StoreEngine* d = Route(key);
-  if (d == nullptr) return Status::kInvalid;
+  if (d == nullptr) return Status::kIOError;
   return d->Range(key, offset, length, out, value_len);
 }
 
@@ -1301,7 +1301,7 @@ Status DiskCacheGroup::RangeInto(const BlockKey& key, uint64_t offset,
                                  uint64_t length, char* dst, size_t dst_cap,
                                  size_t* out_len, size_t* value_len) {
   StoreEngine* d = Route(key);
-  if (d == nullptr) return Status::kInvalid;
+  if (d == nullptr) return Status::kIOError;
   return d->RangeInto(key, offset, length, dst, dst_cap, out_len, value_len);
 }
 
@@ -1309,7 +1309,7 @@ Status DiskCacheGroup::RangeDirect(
     const BlockKey& key, uint64_t offset, uint64_t length, char* io_buf,
     size_t io_cap, const char** out_data, size_t* out_len, size_t* value_len) {
   StoreEngine* d = Route(key);
-  if (d == nullptr) return Status::kInvalid;
+  if (d == nullptr) return Status::kIOError;
   return d->RangeDirect(key, offset, length, io_buf, io_cap, out_data, out_len,
                         value_len);
 }
@@ -1320,7 +1320,7 @@ Status DiskCacheGroup::RangeDirectPrep(const BlockKey& key, uint64_t offset,
   if (out == nullptr) return Status::kInvalid;
   *out = ReadLease{};
   StoreEngine* d = Route(key);
-  if (d == nullptr) return Status::kInvalid;
+  if (d == nullptr) return Status::kIOError;
   return d->RangeDirectPrep(key, offset, length, io_cap, out);
 }
 
@@ -1395,10 +1395,14 @@ std::vector<Status> DiskCacheGroup::CacheDirectBatch(
   std::vector<size_t> route(items.size(), kInvalidDisk);
   for (size_t i = 0; i < items.size(); ++i) {
     const auto& item = items[i];
+    if (item.len == 0 || item.data == nullptr)
+      continue;
     const size_t disk = RouteIndex(item.key);
     route[i] = disk;
-    if (disk == kInvalidDisk || item.len == 0 || item.data == nullptr)
+    if (disk == kInvalidDisk) {
+      out[i] = Status::kIOError;
       continue;
+    }
     if (!limited[i]) {
       out[i] = Status::kOk;  // no admission: the engine decides
       continue;

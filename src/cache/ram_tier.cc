@@ -467,7 +467,7 @@ void RamTier::StopBackground(bool abandon_backlog) {
   for (auto& f : flushers_) if (f.joinable()) f.join();
 }
 
-bool RamTier::WaitForDrain(std::chrono::milliseconds timeout) {
+void RamTier::BeginDrain() {
   // From here on a failed flush is tried again at once: a stop does not wait
   // out a backoff, it gives the failing object its remaining attempts and
   // drops it, as it did before there was a backoff.
@@ -476,10 +476,14 @@ bool RamTier::WaitForDrain(std::chrono::milliseconds timeout) {
     std::lock_guard<std::mutex> lk(sh->mu);
     sh->cv.notify_all();
   }
+}
+
+bool RamTier::WaitForDrain(std::chrono::milliseconds timeout) {
+  BeginDrain();
   const auto deadline = std::chrono::steady_clock::now() + timeout;
   while (DirtyObjects() != 0) {
     if (std::chrono::steady_clock::now() >= deadline) {
-      shutdown_drain_timeouts_.fetch_add(1, std::memory_order_relaxed);
+      NoteShutdownDrainTimeout();
       return false;
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(10));

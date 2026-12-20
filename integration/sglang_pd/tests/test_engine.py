@@ -26,6 +26,30 @@ class EngineContractTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             DfkvTransferEngine("127.0.0.1", ib_device="no-such-rdma-device")
 
+    def test_session_id_failure_closes_native_handle(self):
+        destroyed = []
+
+        class _FakeLib:
+            def dfkv_xfer_create(self, *args):
+                return 0x1234
+
+            def dfkv_xfer_session_id(self, handle, buf, cap):
+                return -1
+
+            def dfkv_xfer_destroy(self, handle):
+                destroyed.append(handle.value if hasattr(handle, "value") else handle)
+
+        import dfkv_pd.engine as eng_mod
+
+        orig = eng_mod.load_library
+        eng_mod.load_library = lambda _p=None: _FakeLib()
+        try:
+            with self.assertRaisesRegex(RuntimeError, "no session id"):
+                DfkvTransferEngine("127.0.0.1", ib_device="")
+        finally:
+            eng_mod.load_library = orig
+        self.assertEqual(destroyed, [0x1234])
+
 
 @unittest.skipUnless(_rails(), "DFKV_RDMA_DEV not set")
 class EngineLoopbackTest(unittest.TestCase):

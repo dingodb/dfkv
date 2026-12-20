@@ -115,3 +115,28 @@ TEST(HttpClient, ShortContentLengthBodyFailsLoud) {
   th.join();
   ::close(srv);
 }
+
+TEST(HttpClient, MalformedChunkSizeFailsLoud) {
+  int srv = socket(AF_INET, SOCK_STREAM, 0);
+  ASSERT_GE(srv, 0);
+  int one = 1; setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+  sockaddr_in a{}; a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK); a.sin_port = 0;
+  ASSERT_EQ(bind(srv, (sockaddr*)&a, sizeof(a)), 0);
+  socklen_t al = sizeof(a); ASSERT_EQ(getsockname(srv, (sockaddr*)&a, &al), 0);
+  ASSERT_EQ(listen(srv, 1), 0);
+  int port = ntohs(a.sin_port);
+  std::thread th([srv] {
+    int c = accept(srv, nullptr, nullptr);
+    char buf[4096]; EXPECT_GT(::read(c, buf, sizeof(buf)), 0);
+    const char* resp =
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+        "not-hex\r\n";
+    EXPECT_EQ(::write(c, resp, std::strlen(resp)), (ssize_t)std::strlen(resp));
+    ::close(c);
+  });
+  TcpHttpTransport t("127.0.0.1:" + std::to_string(port), 2000);
+  HttpResponse r;
+  EXPECT_FALSE(t.Post("/v3/kv/range", "{}", &r));
+  th.join();
+  ::close(srv);
+}

@@ -3366,7 +3366,9 @@ bool LogStore::ReadPayload(const Entry& e, uint64_t offset, size_t n,
 
 void LogStore::DropCorruptLocked(const BlockKey& key, const Entry& e) {
   auto it = index_.find(key);
-  if (it == index_.end() || it->second.generation != e.generation) return;
+  if (it == index_.end() || it->second.generation != e.generation ||
+      !(it->second.loc == e.loc))
+    return;
   ++stats_.read_crc_failures;
   DFKV_LOG_WARN("lse: " + opt_.dir + ": payload checksum mismatch in segment " +
                 std::to_string(e.loc.segment) + " at block " +
