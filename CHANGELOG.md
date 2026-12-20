@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 2.55.0 — 2026-12-21
+
 - Client & dedup (fix): `NodeDedup::Reserve` and `GpuNodeDedup::Reserve` now
   hold `kStatePublishing` across slot identity and `fetch_start_ms` updates for
   empty and expired-ready claims, closing a concurrent takeover/invalidation
