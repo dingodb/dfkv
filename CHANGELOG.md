@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- Client & dedup (fix): `NodeDedup::Reserve` and `GpuNodeDedup::Reserve` now
+  hold `kStatePublishing` across slot identity and `fetch_start_ms` updates for
+  empty and expired-ready claims, closing a concurrent takeover/invalidation
+  data race.
+- RDMA transport (fix): `RdmaTransport::Release` and `Acquire` now retire
+  connections on stale device generations instead of returning or reusing them
+  in idle pools after `DFKV_RDMA_DEVICE_REBUILD` rail rebuilds.
+- RAM tier (fix): use `memory_order_seq_cst` on the `RamTier::SubDirty` /
+  `AwaitDirtyDrop` Dekker store-load pair so weakly-ordered CPUs (ARM64) cannot
+  miss backpressure wakeups.
+- HiCache & SGLang PD (fix): make `_storage_io` / `_storage_setup` guards
+  re-entrant per thread so nested `register_memory` calls drain cleanly during
+  concurrent `close()` without leaking pinned bounce slabs; delegate
+  `sglang_pd`'s import hook across `sys.meta_path` finders so PEP 660 editable
+  SGLang installs are patched.
+
 ## 2.54.0 — 2026-12-20
 
 - Log-structured engine (fix): `DropCorruptLocked` now checks record location

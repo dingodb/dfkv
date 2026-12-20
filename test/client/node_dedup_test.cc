@@ -1235,3 +1235,53 @@ TEST(NodeDedup, TheLastProcessToLeaveRemovesTheSegment) {
   third.reset();
   EXPECT_FALSE(exists());
 }
+
+// Concurrent Reserve / Claim / Invalidate on colliding keys with short TTL and
+// takeover must hold PUBLISHING across slot identity writes so concurrent
+// claimers or invalidators cannot tear key/gen fields.
+TEST(NodeDedup, ConcurrentReserveAndInvalidateOnCollidingWindow) {
+  ShmGuard g("reserve-race");
+  auto o = Opts(g.name);
+  o.slots = 64;
+  o.ttl_ms = 2;
+  o.takeover_ms = 1;
+  o.wait_ms = 5;
+  auto d = NodeDedup::Open(o);
+  ASSERT_TRUE(d);
+
+  constexpr int kThreads = 6;
+  constexpr int kIters = 150;
+  std::atomic<bool> start{false};
+  std::vector<std::thread> threads;
+  for (int t = 0; t < kThreads; ++t) {
+    threads.emplace_back([&, t] {
+      while (!start.load(std::memory_order_acquire)) {}
+      std::string out(1024, '\0');
+      for (int i = 0; i < kIters; ++i) {
+        const uint64_t id = static_cast<uint64_t>((t * 3 + i) % 8);
+        const BlockKey key = K(id);
+        const std::string val = Val(id, 1024);
+        uint64_t tok = 0;
+        const auto role = d->Claim(key, val.size(), &out[0], &tok);
+        if (role == NodeDedup::Role::kFetch) {
+          if ((i + t) % 5 == 0) {
+            d->Abort(key, NodeDedup::Kind::kData, tok);
+          } else {
+            d->Publish(key, NodeDedup::Kind::kData, tok, val.data(), val.size());
+          }
+        } else if (role == NodeDedup::Role::kHit) {
+          EXPECT_EQ(out, val);
+        } else if (role == NodeDedup::Role::kWait) {
+          if (d->WaitCopy(key, val.size(), &out[0])) {
+            EXPECT_EQ(out, val);
+          }
+        }
+        if ((i + t) % 7 == 0) {
+          d->Invalidate(key);
+        }
+      }
+    });
+  }
+  start.store(true, std::memory_order_release);
+  for (auto& th : threads) th.join();
+}

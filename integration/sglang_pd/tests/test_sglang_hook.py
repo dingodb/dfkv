@@ -96,6 +96,40 @@ class HookTest(unittest.TestCase):
         self.assertIs(m.init_mooncake_transfer_engine, first)
         self.assertTrue(first._dfkv_patched)
 
+    def test_editable_meta_path_finder_is_patched(self):
+        """PEP 660 editable installs resolve via a custom MetaPathFinder, not PathFinder."""
+        real_find_spec = importlib.machinery.PathFinder.find_spec
+
+        class FakeEditableFinder(importlib.abc.MetaPathFinder):
+            def find_spec(self, fullname, path, target=None):
+                if fullname == sglang_hook.TARGET:
+                    return real_find_spec(fullname, path, target)
+                return None
+
+        editable = FakeEditableFinder()
+        sys.meta_path.append(editable)
+        try:
+            sglang_hook.install_import_hook()
+            with mock.patch.object(
+                importlib.machinery.PathFinder,
+                "find_spec",
+                side_effect=lambda fullname, path=None, target=None: (
+                    None if fullname == sglang_hook.TARGET
+                    else real_find_spec(fullname, path, target)
+                ),
+            ):
+                m = importlib.import_module(sglang_hook.TARGET)
+            self.assertTrue(
+                getattr(m.init_mooncake_transfer_engine, "_dfkv_patched", False)
+            )
+            with mock.patch.dict(os.environ, {"SGLANG_MOONCAKE_TRANSFER_ENGINE": "dfkv"}):
+                e = m.init_mooncake_transfer_engine("10.0.0.2", gpu_id=1)
+            self.assertIsInstance(e, FakeEngine)
+            self.assertEqual(e.args, ("10.0.0.2", 1, "auto@1"))
+        finally:
+            if editable in sys.meta_path:
+                sys.meta_path.remove(editable)
+
 
 if __name__ == "__main__":
     unittest.main()

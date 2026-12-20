@@ -1323,20 +1323,38 @@ def _with_retain_scope(method):
     return wrapper
 
 
+_IO_GUARD_LOCAL = threading.local()
+
+
 def _storage_io(method, *, setup=False, device=False):
     """Keep the client alive for the whole call, including post-write TTL."""
     @functools.wraps(method)
     def wrapper(self, *args, **kwargs):
-        lock = self._operation_lock()
-        with lock:
-            self._check_open()
-            if self._tp_sharded_mla and not setup:
-                if not self._layout_confirmed:
-                    raise RuntimeError(
-                        "layout not confirmed: waiting for on_host_pools_registered()")
-                if device:
-                    raise RuntimeError("non-replicated MLA requires host transfers")
-            self._inflight_io += 1
+        active = getattr(_IO_GUARD_LOCAL, "active", None)
+        if active is None:
+            active = {}
+            _IO_GUARD_LOCAL.active = active
+        key = id(self)
+        nested = active.get(key, 0) > 0
+        lock = None
+        if not nested:
+            lock = self._operation_lock()
+            with lock:
+                self._check_open()
+                if self._tp_sharded_mla and not setup:
+                    if not self._layout_confirmed:
+                        raise RuntimeError(
+                            "layout not confirmed: waiting for on_host_pools_registered()")
+                    if device:
+                        raise RuntimeError("non-replicated MLA requires host transfers")
+                self._inflight_io += 1
+        elif self._tp_sharded_mla and not setup:
+            if not self._layout_confirmed:
+                raise RuntimeError(
+                    "layout not confirmed: waiting for on_host_pools_registered()")
+            if device:
+                raise RuntimeError("non-replicated MLA requires host transfers")
+        active[key] = active.get(key, 0) + 1
         failed = False
         try:
             return method(self, *args, **kwargs)
@@ -1344,16 +1362,22 @@ def _storage_io(method, *, setup=False, device=False):
             failed = True
             raise
         finally:
-            with lock:
-                self._inflight_io -= 1
-                drain = self._close_requested and self._inflight_io == 0
-            if drain:
-                try:
-                    self.close()
-                except Exception:
-                    if not (failed or self._invalid_reason):
-                        raise
-                    _log.exception("dfkv: cleanup failed after HiCache rejection")
+            remaining = active.get(key, 1) - 1
+            if remaining <= 0:
+                active.pop(key, None)
+            else:
+                active[key] = remaining
+            if not nested:
+                with lock:
+                    self._inflight_io -= 1
+                    drain = self._close_requested and self._inflight_io == 0
+                if drain:
+                    try:
+                        self.close()
+                    except Exception:
+                        if not (failed or self._invalid_reason):
+                            raise
+                        _log.exception("dfkv: cleanup failed after HiCache rejection")
     return wrapper
 
 

@@ -1261,7 +1261,7 @@ RamTier::Admission RamTier::AwaitDirtyDrop(
   Admission admission = Admission::kBackpressure;
   if (before_backpressure_wait_registration_for_test_)
     before_backpressure_wait_registration_for_test_();
-  dirty_drop_waiters_.fetch_add(1, std::memory_order_acq_rel);
+  dirty_drop_waiters_.fetch_add(1, std::memory_order_seq_cst);
   if (after_backpressure_wait_registration_for_test_)
     after_backpressure_wait_registration_for_test_();
   for (;;) {
@@ -1270,7 +1270,7 @@ RamTier::Admission RamTier::AwaitDirtyDrop(
     {
       std::unique_lock<std::mutex> lk(dirty_drop_mu_);
       dropped = dirty_drop_cv_.wait_until(lk, deadline, [&] {
-        return dirty_drop_generation_.load(std::memory_order_acquire) !=
+        return dirty_drop_generation_.load(std::memory_order_seq_cst) !=
                    seen ||
                put_waits_stopped_.load(std::memory_order_acquire);
       });
@@ -2155,10 +2155,12 @@ void RamTier::SubDirty(uint32_t lane, uint64_t bytes) {
   // object between a PUT's initial refusal and its waiter registration. The
   // registration itself cannot be what makes that drop observable. Waiting
   // PUTs then acquire the generation before retrying the dirty-byte checks.
-  dirty_drop_generation_.fetch_add(1, std::memory_order_release);
+  // seq_cst pairs with AwaitDirtyDrop's waiter registration + generation load
+  // (Dekker store-load ordering on weakly-ordered CPUs such as ARM64).
+  dirty_drop_generation_.fetch_add(1, std::memory_order_seq_cst);
   // The mutex closes the predicate-check/notification race. Avoid taking it
   // or calling into the CV when nobody can be waiting.
-  if (dirty_drop_waiters_.load(std::memory_order_acquire) != 0) {
+  if (dirty_drop_waiters_.load(std::memory_order_seq_cst) != 0) {
     { std::lock_guard<std::mutex> lk(dirty_drop_mu_); }
     dirty_drop_cv_.notify_all();
   }
