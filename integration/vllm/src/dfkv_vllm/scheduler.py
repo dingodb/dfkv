@@ -180,7 +180,10 @@ class DfkvStoreScheduler:
                 num_hash_lookahead_tokens=getattr(self, "_num_hash_lookahead_tokens", 0),
                 alignment_tokens=align,
             )
-            token_len = min(token_len, len(request.block_hashes) * align)
+            token_len = min(
+                token_len,
+                len(request.block_hashes) * self._hash_block_size // align * align,
+            )
         else:
             token_len = (request.num_tokens - 1) // align * align
         requested_ttl = _requested_retention_ttl(request)

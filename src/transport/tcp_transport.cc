@@ -385,6 +385,10 @@ std::vector<Status> TcpTransport::RangeInto(
   std::vector<Status> statuses;
   statuses.reserve(keys.size());
   for (size_t i = 0; i < keys.size(); ++i) {
+    if (!ValidBuffer(dsts[i].payload, dsts[i].n)) {
+      statuses.push_back(Status::kInvalid);
+      continue;
+    }
     uint64_t stored = 0;
     statuses.push_back(RoundTripInto(node, keys[i], 0, dsts[i].n,
                                      dsts[i].payload, dsts[i].n, &stored,

@@ -3430,6 +3430,7 @@ void RdmaServer::Serve(
 
     auto finish_sync_waiting = [&]() -> bool {
       if (!has_sync_fallbacks) return true;
+      if (fused_pending.active) return true;
       if (ring_inflight() != 0 ||
           std::any_of(queue.begin(), queue.end(), [](const Queued& qd) {
             return qd.disk_state == DiskState::kWaiting;
@@ -3442,6 +3443,9 @@ void RdmaServer::Serve(
         if (qd.reply.deferred) {
           qd.disk_state = DiskState::kReleaseWait;
           qd.ready = false;
+          // Another kSyncFallback may follow this deferred release; resume
+          // after the LOCAL_INV CQE clears fused_pending.active.
+          return true;
         } else {
           qd.disk_state = DiskState::kComplete;
           qd.ready = true;

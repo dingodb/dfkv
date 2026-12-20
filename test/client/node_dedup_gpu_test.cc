@@ -2054,6 +2054,23 @@ TEST(GpuDedupClientDeathTest, AFailingSyncMemopsWarningOnlySkipsTheLine) {
   EXPECT_EXIT(SyncMemopsSweep(), ::testing::ExitedWithCode(0), "");
 }
 
+TEST(GpuNodeDedup, DestroyFromThreadWithoutCtxSucceeds) {
+  if (!EnsureCudaCtx()) GTEST_SKIP() << "no CUDA device";
+  ShmGuard g("destroy-no-ctx");
+  auto d = GpuNodeDedup::Open(Opts(g.name));
+  ASSERT_TRUE(d);
+  KeyBufs k(91);
+  size_t got = 0;
+  uint64_t token = 0;
+  ASSERT_EQ(d->ClaimSg(K(91), &k.s, 1, 4096, &got, &token),
+            GpuNodeDedup::Role::kFetch);
+  d->PublishSg(K(91), token, &k.s, 1, 4096);
+  // Destroy on a fresh thread that has never bound a CUDA context.
+  std::thread([holder = std::move(d)]() mutable {
+    holder.reset();
+  }).join();
+}
+
 #ifdef DFKV_GPU_TEST_SIMULATED
 int main(int argc, char** argv) {
   // The simulated driver must be the first libcuda.so.1 the loader finds,

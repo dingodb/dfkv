@@ -1,3 +1,4 @@
+#include "transport/tcp_transport.h"
 #include "transport/transport.h"
 
 #include <gtest/gtest.h>
@@ -112,6 +113,14 @@ TEST(TransportValidation, ScatterGatherRejectsNullNonEmptySegments) {
   RangeDstMulti bad_read{{{nullptr, 1}}};
   EXPECT_EQ(transport.RangeIntoMulti("node", {{1, 2}}, {bad_read}, nullptr)[0],
             Status::kInvalid);
+}
+
+TEST(TransportValidation, TcpRangeIntoRejectsNullNonEmptyBufferWithoutDialing) {
+  TcpTransport tcp;
+  RangeDst bad{nullptr, 64, DestinationMemoryKind::kHost};
+  auto sts = tcp.RangeInto("127.0.0.1:1", {{1, 2}}, {bad}, nullptr);
+  ASSERT_EQ(sts.size(), 1u);
+  EXPECT_EQ(sts[0], Status::kInvalid);
 }
 
 }  // namespace

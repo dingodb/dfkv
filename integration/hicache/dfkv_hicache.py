@@ -2615,6 +2615,29 @@ class DfkvHiCache(HiCacheStorage):
             self._sg_chunks = {}
         self._sg_chunks["kv"] = max(1, (segments + w - 1) // w)
 
+    def _record_sidecar_sg_groups(self, key: str, device_pool) -> None:
+        """Record how many SG groups a device-direct sidecar page occupies."""
+        from sglang.srt.mem_cache.device_page_meta import (
+            get_device_sidecar_page_buffer_meta,
+        )
+        try:
+            page_size = int(getattr(device_pool, "page_size", 0) or
+                            getattr(getattr(self, "mem_pool_device", None), "page_size", 0) or
+                            self.cfg.get("page_size", 1))
+            page = list(range(max(1, page_size)))
+            seg_ptrs, _sizes = get_device_sidecar_page_buffer_meta(device_pool, page)
+            segments = len(seg_ptrs[0])
+        except Exception as exc:
+            _log.warning(
+                "dfkv: SG group count of device sidecar %r unknown until its "
+                "first device transfer (%s: %s); until then only group 0 "
+                "of a page is probed and retained", key, type(exc).__name__, exc)
+            return
+        w = self._sg_width()
+        if not hasattr(self, "_sg_chunks"):
+            self._sg_chunks = {}
+        self._sg_chunks[key] = max(1, (segments + w - 1) // w)
+
     def _set_sidecar_components(self, key: str) -> None:
         """Components of a device sidecar: one object per page.
 
@@ -2662,6 +2685,8 @@ class DfkvHiCache(HiCacheStorage):
             # one-object host pool it is the same on every TP rank only for an
             # MLA model.
             self._set_sidecar_components(key)
+            if getattr(self, "_device_direct_requested", False):
+                self._record_sidecar_sg_groups(key, device_pool)
             result.result = (
                 f"registered {registered} sidecar device region(s)"
                 if registered else "no sidecar device buffer registered")
@@ -2713,6 +2738,8 @@ class DfkvHiCache(HiCacheStorage):
             self._note_pool_layout(name, mem_pool_device_draft, device=True)
             # Same API-proven one-object layout as the target indexer sidecar.
             self._set_sidecar_components(name)
+            if getattr(self, "_device_direct_requested", False):
+                self._record_sidecar_sg_groups(name, mem_pool_device_draft)
             result.result = (
                 f"registered {registered} draft indexer region(s)"
                 if registered else "no draft indexer buffer registered")
@@ -3402,8 +3429,11 @@ class DfkvHiCache(HiCacheStorage):
         return self._rank_writes_kv() or not self._pool_is_replicated(name)
 
     def _retain_side_pools(self):
+        draft_sidecar = getattr(self, "_draft_sidecar_name", None)
         for name in getattr(self, "_pool_component_names", ()):
-            if name not in ("kv", "__default__") and self._rank_writes_pool(name):
+            if (name not in ("kv", "__default__")
+                    and name != draft_sidecar
+                    and self._rank_writes_pool(name)):
                 yield name
 
     def _stored_keys(self, pool: str, page_hash) -> List[bytes]:
@@ -3438,7 +3468,8 @@ class DfkvHiCache(HiCacheStorage):
         return sks
 
     def _retain_draft_keys(self, keys) -> List[bytes]:
-        """The EAGLE draft KV objects of these pages that this rank writes.
+        """The EAGLE draft KV (and optional draft indexer sidecar) objects of
+        these pages that this rank writes.
 
         A draft write applies its TTL like every write; without these keys a
         touch renewed the target's KV and never the draft's, so the draft
@@ -3446,18 +3477,28 @@ class DfkvHiCache(HiCacheStorage):
         and SG groups per page) is known once this process has moved a
         draft page; before that the draft is not renewed.
         """
-        if not self._rank_writes_draft():
-            return []
-        sub, chunks = self._draft_layout
-        return [self._sg_group_key(sk, ci) for k in keys
-                for sk in self._draft_keys(k, sub) for ci in range(chunks)]
+        out: List[bytes] = []
+        if self._rank_writes_draft():
+            sub, chunks = self._draft_layout
+            out.extend(self._sg_group_key(sk, ci) for k in keys
+                       for sk in self._draft_keys(k, sub) for ci in range(chunks))
+        draft_sidecar = getattr(self, "_draft_sidecar_name", None)
+        if draft_sidecar and self._rank_writes_pool(draft_sidecar):
+            for k in keys:
+                out.extend(self._stored_keys(draft_sidecar, k))
+        return out
 
     def _retain_draft_count(self, npages: int) -> int:
         """How many of _retain_object_keys' keys (the last ones) are draft."""
-        if not self._rank_writes_draft():
-            return 0
-        sub, chunks = self._draft_layout
-        return npages * sub * chunks
+        count = 0
+        if self._rank_writes_draft():
+            sub, chunks = self._draft_layout
+            count += npages * sub * chunks
+        draft_sidecar = getattr(self, "_draft_sidecar_name", None)
+        if draft_sidecar and self._rank_writes_pool(draft_sidecar):
+            chunks = getattr(self, "_sg_chunks", {}).get(draft_sidecar, 1)
+            count += npages * self._pool_sub(draft_sidecar) * chunks
+        return count
 
     def _rank_writes_draft(self) -> bool:
         """Whether this rank writes draft KV objects (layout known)."""
@@ -5175,15 +5216,21 @@ class DfkvHiCache(HiCacheStorage):
             for tr in pool_transfers or []:
                 name = str(tr.name)
                 sub = self._pool_sub(name)
-                # Device-direct sidecars store explicit scatter-group keys, so
-                # probe group 0 just as batch_exists does for the main KV. A
-                # host sidecar stores the bare pool key.
+                # Device-direct sidecars store explicit scatter-group keys; probe
+                # and renew every SG group the sidecar occupies, matching
+                # _kv_probe_keys for primary KV. A host sidecar stores bare keys.
                 dev_side = name in getattr(self, "_sidecar_device_pools", {})
+                chunks = (getattr(self, "_sg_chunks", {}).get(name, 1)
+                          if dev_side else 1)
+                per_page = sub * chunks
                 start = len(sks)
-                sks.extend(self._sg_group_key(sk, 0) if dev_side else sk
-                           for k in keys
-                           for sk in self._pool_keys(name, k, dev_side))
-                probes.append((tr, name, sub, dev_side, start))
+                if dev_side:
+                    for k in keys:
+                        sks.extend(self._stored_keys(name, k))
+                else:
+                    sks.extend(sk for k in keys
+                               for sk in self._pool_keys(name, k, False))
+                probes.append((tr, name, sub, chunks, per_page, dev_side, start))
             found = self._batch_exist_flat(sks, renew=False) if sks else []
             kv_pages = self._kv_prefix(
                 keys, (kv_sks, found[:len(kv_sks)]), t0, trace_mark)
@@ -5197,14 +5244,14 @@ class DfkvHiCache(HiCacheStorage):
             restorable = set(range(1, kv_pages + 1))
             judged = []
             trace_boundaries = {} if trace is not None else None
-            for tr, name, sub, _dev_side, start in probes:
+            for tr, name, sub, _chunks, per_page, _dev_side, start in probes:
                 # Pools after the one that leaves no usable prefix get no
                 # verdict, as in SGLang's reference.
                 if not restorable:
                     break
-                end = start + kv_pages * sub
+                end = start + kv_pages * per_page
                 judged.append((start, end))
-                present = self._fold(found[start:end], kv_pages, sub)
+                present = self._fold(found[start:end], kv_pages, per_page)
                 if tr.hit_policy == PoolHitPolicy.TRAILING_PAGES:
                     # Only the *last* `trailing` pages of a candidate prefix need
                     # this pool, as in SGLang's reference batch_exists_v2.
@@ -5252,13 +5299,13 @@ class DfkvHiCache(HiCacheStorage):
             if trace is not None:
                 try:
                     judged_starts = {start for start, _end in judged}
-                    for tr, name, sub, dev_side, start in (
+                    for tr, name, sub, chunks, per_page, dev_side, start in (
                             probes if kv_pages else ()):
-                        end = start + kv_pages * sub
+                        end = start + kv_pages * per_page
                         renewed = self._has_retain and start in judged_starts
                         native_pages = self._trace_native_pages(
                             keys[:kv_pages], sks[start:end], sub,
-                            self._pool_components(name), 1, dev_side)
+                            self._pool_components(name), chunks, dev_side)
                         self._record_prefix_trace(
                             trace, trace_mark, "batch_exists_v2_pool",
                             keys[:kv_pages], native_pages, found[start:end],

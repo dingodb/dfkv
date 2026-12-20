@@ -61,6 +61,14 @@ bool ParseResponseHead(const std::string& raw, int* status, long* content_length
 }
 
 namespace {
+ssize_t ReadSome(int fd, char* buf, size_t cap) {
+  for (;;) {
+    ssize_t n = ::read(fd, buf, cap);
+    if (n < 0 && errno == EINTR) continue;
+    return n;
+  }
+}
+
 // Dechunk a Transfer-Encoding: chunked body. `buf` already holds the header plus
 // whatever body bytes arrived; `off` is the first body byte. Reads more from fd
 // as needed. Returns false on premature close / malformed framing.
@@ -70,19 +78,23 @@ bool ReadChunkedBody(int fd, std::string& buf, size_t off, std::string* body) {
   while (true) {
     size_t crlf;
     while ((crlf = buf.find("\r\n", off)) == std::string::npos) {
-      ssize_t n = ::read(fd, chunk, sizeof(chunk));
+      ssize_t n = ReadSome(fd, chunk, sizeof(chunk));
       if (n <= 0) return false;
       buf.append(chunk, n);
     }
     std::string sizeline = buf.substr(off, crlf - off);
     size_t semi = sizeline.find(';');  // ignore chunk extensions
     if (semi != std::string::npos) sizeline.resize(semi);
-    long sz = std::strtol(sizeline.c_str(), nullptr, 16);
-    if (sz < 0) return false;
+    char* end = nullptr;
+    errno = 0;
+    long sz = std::strtol(sizeline.c_str(), &end, 16);
+    if (errno != 0 || end == sizeline.c_str() || sz < 0) return false;
+    while (*end == ' ' || *end == '\t') ++end;
+    if (*end != '\0') return false;
     off = crlf + 2;
     if (sz == 0) return true;  // final chunk; trailers (if any) ignored
     while (buf.size() < off + (size_t)sz + 2) {  // chunk data + trailing CRLF
-      ssize_t n = ::read(fd, chunk, sizeof(chunk));
+      ssize_t n = ReadSome(fd, chunk, sizeof(chunk));
       if (n <= 0) return false;
       buf.append(chunk, n);
     }
@@ -103,7 +115,7 @@ bool TcpHttpTransport::Post(const std::string& path, const std::string& body,
   char chunk[4096];
   int status = 0; long clen = -1; size_t head_end = 0;
   while (!ParseResponseHead(buf, &status, &clen, &head_end)) {
-    ssize_t n = ::read(fd, chunk, sizeof(chunk));
+    ssize_t n = ReadSome(fd, chunk, sizeof(chunk));
     if (n <= 0) { ::close(fd); return false; }
     buf.append(chunk, n);
   }
@@ -111,7 +123,7 @@ bool TcpHttpTransport::Post(const std::string& path, const std::string& body,
     if (!ReadChunkedBody(fd, buf, head_end, &out->body)) { ::close(fd); return false; }
   } else if (clen >= 0) {
     while (buf.size() - head_end < (size_t)clen) {
-      ssize_t n = ::read(fd, chunk, sizeof(chunk));
+      ssize_t n = ReadSome(fd, chunk, sizeof(chunk));
       if (n <= 0) break;
       buf.append(chunk, n);
     }
@@ -119,7 +131,8 @@ bool TcpHttpTransport::Post(const std::string& path, const std::string& body,
     out->body = buf.substr(head_end, clen);
   } else {  // no length, no chunked: read to EOF (Connection: close)
     ssize_t n;
-    while ((n = ::read(fd, chunk, sizeof(chunk))) > 0) buf.append(chunk, n);
+    while ((n = ReadSome(fd, chunk, sizeof(chunk))) > 0) buf.append(chunk, n);
+    if (n < 0) { ::close(fd); return false; }
     out->body = buf.substr(head_end);
   }
   out->status = status;

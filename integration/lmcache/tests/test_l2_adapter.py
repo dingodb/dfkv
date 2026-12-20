@@ -371,6 +371,53 @@ def test_delete_empty_and_unknown_key_safe():
         a.close()
 
 
+def test_init_failure_cleans_up_loop_thread_and_eventfds():
+    import threading
+
+    closed_efds = []
+    orig_create = l2mod.create_event_notifier
+    orig_client = l2mod.DfkvNativeClient
+
+    class _TrackedNotifier:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def fileno(self):
+            return self._inner.fileno()
+
+        def close(self):
+            closed_efds.append(self)
+            self._inner.close()
+
+    class _BoomClient:
+        def __init__(self, **kwargs):
+            raise RuntimeError("boom")
+
+    before_threads = {t.ident for t in threading.enumerate() if t.name == "dfkv-l2-loop"}
+    l2mod.create_event_notifier = lambda: _TrackedNotifier(orig_create())
+    l2mod.DfkvNativeClient = _BoomClient  # type: ignore[assignment]
+    try:
+        cfg = DfkvL2AdapterConfig.from_dict(
+            {
+                "url": "dfkv://127.0.0.1:28150/glm",
+                "membership": "mds",
+                "model_name": "unit-test",
+            }
+        )
+        try:
+            DfkvL2Adapter(cfg)
+            assert False, "expected RuntimeError"
+        except RuntimeError as exc:
+            assert "boom" in str(exc)
+    finally:
+        l2mod.create_event_notifier = orig_create
+        l2mod.DfkvNativeClient = orig_client
+
+    after_threads = {t.ident for t in threading.enumerate() if t.name == "dfkv-l2-loop"}
+    assert after_threads == before_threads
+    assert len(closed_efds) == 3
+
+
 def _run_all():
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     failed = 0

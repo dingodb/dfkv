@@ -351,35 +351,52 @@ class DfkvL2Adapter(L2AdapterInterface):
         )
         self._loop_thread.start()
 
-        # Register the server's L1 arena for RDMA zero-copy when available.
-        rdma_pools = []
-        if l1_memory_desc is not None:
-            ptr = int(getattr(l1_memory_desc, "ptr", 0) or 0)
-            size = int(getattr(l1_memory_desc, "size", 0) or 0)
-            if ptr and size:
-                rdma_pools = [(ptr, size)]
+        try:
+            # Register the server's L1 arena for RDMA zero-copy when available.
+            rdma_pools = []
+            if l1_memory_desc is not None:
+                ptr = int(getattr(l1_memory_desc, "ptr", 0) or 0)
+                size = int(getattr(l1_memory_desc, "size", 0) or 0)
+                if ptr and size:
+                    rdma_pools = [(ptr, size)]
 
-        namespace = canonical_namespace(
-            config.model_name,
-            LMCACHE_RAW_V1,
-            tenant_id=config.tenant_id,
-            model_revision=config.model_revision,
-            dtype="opaque-lmcache-l2",
-        )
+            namespace = canonical_namespace(
+                config.model_name,
+                LMCACHE_RAW_V1,
+                tenant_id=config.tenant_id,
+                model_revision=config.model_revision,
+                dtype="opaque-lmcache-l2",
+            )
 
-        endpoint = parse_dfkv_url(config.url, membership=config.membership)
-        self._client = DfkvNativeClient(
-            raw_endpoint=endpoint.raw_endpoint,
-            group=endpoint.group,
-            membership=endpoint.membership,
-            key_namespace=namespace,
-            lib_path=config.lib,
-            mds_poll_ms=config.mds_poll_ms,
-            model=config.model_name,
-            rdma_pools=rdma_pools,
-            loop=self._loop,
-            get_parallelism=config.num_workers,
-        )
+            endpoint = parse_dfkv_url(config.url, membership=config.membership)
+            self._client = DfkvNativeClient(
+                raw_endpoint=endpoint.raw_endpoint,
+                group=endpoint.group,
+                membership=endpoint.membership,
+                key_namespace=namespace,
+                lib_path=config.lib,
+                mds_poll_ms=config.mds_poll_ms,
+                model=config.model_name,
+                rdma_pools=rdma_pools,
+                loop=self._loop,
+                get_parallelism=config.num_workers,
+            )
+        except BaseException:
+            try:
+                self._loop.call_soon_threadsafe(self._loop.stop)
+                self._loop_thread.join(timeout=5.0)
+            except Exception:
+                pass
+            try:
+                self._loop.close()
+            except Exception:
+                pass
+            for efd in (self._store_efd, self._lookup_efd, self._load_efd):
+                try:
+                    efd.close()
+                except Exception:
+                    pass
+            raise
         logger.info(
             "DfkvL2Adapter ready: endpoint=%s group=%s membership=%s "
             "namespace=%s rdma_pools=%d transport=%s",

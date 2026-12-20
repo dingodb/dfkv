@@ -510,6 +510,17 @@ class EngineImpl final : public Engine {
         delete cl;
       }
     }
+    if (const CudaApi* api = Cuda();
+        api != nullptr && api->cuDevicePrimaryCtxRelease != nullptr) {
+      std::lock_guard<std::mutex> lk(ctx_mu_);
+      for (const auto& kv : contexts_) {
+        CudaApi::CUdevice dev = 0;
+        if (api->cuDeviceGet(&dev, kv.first) == 0) {
+          api->cuDevicePrimaryCtxRelease(dev);
+        }
+      }
+      contexts_.clear();
+    }
     {
       std::lock_guard<std::mutex> lk(local_mu_);
       local_.reset();

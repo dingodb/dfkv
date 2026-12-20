@@ -113,14 +113,12 @@ void MetricsHttpServer::Stop() {
   if (listen_fd_ >= 0) ::shutdown(listen_fd_, SHUT_RDWR);
   if (accept_thread_.joinable()) accept_thread_.join();
   if (listen_fd_ >= 0) { ::close(listen_fd_); listen_fd_ = -1; }
-  std::vector<int> fds;
   std::vector<Conn> conns;
   {
     std::lock_guard<std::mutex> lk(conn_mu_);
-    fds.assign(conn_fds_.begin(), conn_fds_.end());
+    for (int fd : conn_fds_) ::shutdown(fd, SHUT_RDWR);
     conns.swap(conns_);
   }
-  for (int fd : fds) ::shutdown(fd, SHUT_RDWR);
   for (auto& c : conns) if (c.th.joinable()) c.th.join();
 }
 

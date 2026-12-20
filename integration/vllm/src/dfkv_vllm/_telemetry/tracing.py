@@ -260,14 +260,14 @@ def configure(cfg: Optional[dict] = None, connector_type: str = "",
         connector_id = config.resolve_connector_id(cfg, tp_rank)
         generic_endpoint = str(config.resolve(
             cfg, "otlp_endpoint", config.ENV_OTLP_ENDPOINT, "")).strip()
-        endpoint = str(config.resolve(
+        trace_endpoint = str(config.resolve(
             cfg, "trace_otlp_endpoint", config.ENV_TRACE_OTLP_ENDPOINT,
             "")).strip()
         protocol = str(config.resolve(
             cfg, "otlp_protocol", config.ENV_OTLP_PROTOCOL, "")).strip()
-        if not endpoint:
-            endpoint = generic_endpoint
-        if _exporter is None and _grpc_target(endpoint, protocol):
+        endpoint = trace_endpoint or generic_endpoint
+        effective_protocol = "" if trace_endpoint else protocol
+        if _exporter is None and _grpc_target(endpoint, effective_protocol):
             warnings.warn(
                 "dfkv trace exporter requires OTLP/HTTP; the selected trace "
                 "endpoint/protocol is gRPC. Set DFKV_TRACE_OTLP_ENDPOINT to "

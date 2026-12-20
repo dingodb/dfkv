@@ -415,6 +415,7 @@ GpuNodeDedup::~GpuNodeDedup() {
     e.pid.store(0, std::memory_order_release);
   }
   if (cu_) {
+    if (self_device_ >= 0) EnsureThreadCtx();
     for (auto& pm : peer_map_)
       if (pm.base) cu_->IpcCloseMemHandle(pm.base);  // best-effort at teardown
     if (stream_) cu_->StreamDestroy(stream_);

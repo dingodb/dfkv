@@ -286,14 +286,12 @@ void MdsServer::Stop() {
   if (listen_fd_ >= 0) ::shutdown(listen_fd_, SHUT_RDWR);
   if (accept_thread_.joinable()) accept_thread_.join();
   if (listen_fd_ >= 0) { ::close(listen_fd_); listen_fd_ = -1; }
-  std::vector<int> fds;
   std::vector<Conn> conns;
   {
     std::lock_guard<std::mutex> lk(conn_mu_);
-    fds.assign(conn_fds_.begin(), conn_fds_.end());
+    for (int fd : conn_fds_) ::shutdown(fd, SHUT_RDWR);
     conns.swap(conns_);
   }
-  for (int fd : fds) ::shutdown(fd, SHUT_RDWR);
   for (auto& c : conns) if (c.th.joinable()) c.th.join();
 }
 
@@ -376,8 +374,8 @@ void MdsServer::AcceptLoop() {
             std::lock_guard<std::mutex> lk(conn_mu_);
             for (auto it = conn_fds_.begin(); it != conn_fds_.end(); ++it)
               if (*it == fd) { conn_fds_.erase(it); break; }
+            ::close(fd);
           }
-          ::close(fd);
           done->store(true, std::memory_order_release);  // last act
         })) {
       accept_guard_.OnThreadStartFailure();

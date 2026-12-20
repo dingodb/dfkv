@@ -693,6 +693,72 @@ class Ownership(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             b.retain_owns_objects()
 
+    def test_draft_indexer_is_treated_as_draft_not_target_side_pool(self):
+        b = _backend(writer=True, device=True, kda=False, indexer=True)
+        b._draft_sidecar_name = "draft_indexer"
+        b._pool_component_names["draft_indexer"] = ("all",)
+        b._pool_replicated["draft_indexer"] = True
+        b._sidecar_device_pools = {"draft_indexer": _DevicePool(layers=61, sub=1)}
+        b._sg_chunks = {"kv": 1, "draft_indexer": 3}
+
+        self.assertNotIn("draft_indexer", list(b._retain_side_pools()))
+        draft_keys = b._retain_draft_keys(["p0", "p1"])
+        self.assertEqual(len(draft_keys), 2 * 3)
+        self.assertEqual(b._retain_draft_count(2), 2 * 3)
+        all_keys = b._retain_object_keys(["p0", "p1"])
+        self.assertEqual(all_keys[-len(draft_keys):], draft_keys)
+
+    def test_batch_exists_v2_probes_and_renews_all_device_sidecar_sg_groups(self):
+        import enum
+
+        class PoolHitPolicy(enum.Enum):
+            ALL_PAGES = "all_pages"
+            TRAILING_PAGES = "trailing_pages"
+
+        class PoolTransferResult:
+            def __init__(self, kv_hit_pages=0, pool_hit_pages=None, restorable_lengths=None):
+                self.kv_hit_pages = kv_hit_pages
+                self.pool_hit_pages = pool_hit_pages or {}
+                self.restorable_lengths = restorable_lengths or []
+
+        H.PoolHitPolicy = PoolHitPolicy
+        H.PoolTransferResult = PoolTransferResult
+        sys.modules["sglang.srt.mem_cache.hicache_storage"].PoolHitPolicy = PoolHitPolicy
+        sys.modules["sglang.srt.mem_cache.hicache_storage"].PoolTransferResult = PoolTransferResult
+
+        b = _backend(writer=True, device=True, kda=False, indexer=True)
+        b._device_direct_requested = True
+        b._has_retain = True
+        b._sidecar_device_pools = {"indexer": _DevicePool(layers=61, sub=1)}
+        b._sg_chunks = {"kv": 1, "indexer": 3}
+        b._replay_trace = None
+
+        probed = []
+        renewed = []
+        # Make group 1 of page 1 missing for indexer -> page 1 must miss!
+        missing_key = b._stored_keys("indexer", "p1")[1]
+
+        def fake_exist_flat(sks, renew=False):
+            probed.extend(sks)
+            return [k != missing_key for k in sks]
+
+        b._batch_exist_flat = fake_exist_flat
+        b._renew_async = lambda keys: renewed.extend(keys)
+
+        tr = types.SimpleNamespace(name="indexer", keys=["p0", "p1"],
+                                   hit_policy=PoolHitPolicy.ALL_PAGES)
+        res = b.batch_exists_v2(["p0", "p1"], [tr])
+        # Page 0 has all 3 indexer SG groups; page 1 misses group 1 -> hit=1.
+        self.assertEqual(res.kv_hit_pages, 1)
+        self.assertEqual(res.pool_hit_pages.get("indexer"), 1)
+        # All 3 SG groups of page 0 and page 1 were probed; all 3 of page 0 renewed.
+        p0_indexer_keys = b._stored_keys("indexer", "p0")
+        for k in p0_indexer_keys:
+            self.assertIn(k, probed)
+            self.assertIn(k, renewed)
+        self.assertIn(missing_key, probed)
+        self.assertNotIn(missing_key, renewed)
+
 
 if __name__ == "__main__":
     unittest.main()
