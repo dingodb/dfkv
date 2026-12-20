@@ -540,6 +540,33 @@ class TestSgGroupKey(unittest.TestCase):
         self.assertEqual(seen, [(0x1000, 4096)])
         self.assertIn("rc=-1", logs.output[0])
 
+    def test_nested_register_memory_survives_concurrent_close(self):
+        seen = []
+        closed = []
+
+        class FakeLib:
+            def dfkv_register_memory(self, _h, base, size):
+                seen.append((base.value, size.value))
+                return 0
+
+        inst = _mk_instance(29)
+        inst._lib = FakeLib()
+        inst._h = 1
+        inst.close = lambda: closed.append(True)
+
+        @H._storage_setup
+        def outer(self_obj):
+            # Simulate concurrent close() arriving while outer setup is in flight.
+            self_obj._close_requested = True
+            return self_obj.register_memory(0x2000, 8192)
+
+        self.assertTrue(outer(inst))
+        self.assertEqual(seen, [(0x2000, 8192)])
+        self.assertEqual(closed, [True])
+        # A subsequent top-level call must still fail fast while closing.
+        with self.assertRaises(RuntimeError):
+            inst.register_memory(0x3000, 4096)
+
 
 class TestFlattenDeviceKeyNames(unittest.TestCase):
     """layer_num=13 under width 4 → 4 chunks (4+4+4+1); under 29 → 1 chunk."""

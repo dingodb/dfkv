@@ -458,9 +458,8 @@ GpuNodeDedup::Slot* GpuNodeDedup::Reserve(const BlockKey& key) {
     Slot& s = slots_[idx];
     uint32_t st = s.state.load(std::memory_order_acquire);
     bool claim = false;
-    bool locked = false;  // claimed a stale fetch: holds PUBLISHING (below)
     if (st == kStateEmpty) {
-      claim = s.state.compare_exchange_strong(st, kStateFetching,
+      claim = s.state.compare_exchange_strong(st, kStatePublishing,
                                               std::memory_order_acq_rel);
     } else if (st == kStateReady &&
                (AgeMs(now, s.fetch_start_ms.load(std::memory_order_relaxed)) >
@@ -468,14 +467,14 @@ GpuNodeDedup::Slot* GpuNodeDedup::Reserve(const BlockKey& key) {
                 Unusable(s))) {
       // Expired, or nobody can copy it any more (see Unusable): left in
       // place it would only keep the key from being shared until it expires.
-      claim = s.state.compare_exchange_strong(st, kStateFetching,
+      claim = s.state.compare_exchange_strong(st, kStatePublishing,
                                               std::memory_order_acq_rel);
     } else if (st == kStateFetching) {
       // A fetch older than the takeover age, of any key: see NodeDedup::
       // Reserve. Taken under PUBLISHING, as a takeover is.
       const uint64_t started = s.fetch_start_ms.load(std::memory_order_relaxed);
       if (started < now && now - started > static_cast<uint64_t>(takeover_ms_)) {
-        claim = locked = s.state.compare_exchange_strong(
+        claim = s.state.compare_exchange_strong(
             st, kStatePublishing, std::memory_order_acq_rel);
       }
     }
@@ -490,7 +489,7 @@ GpuNodeDedup::Slot* GpuNodeDedup::Reserve(const BlockKey& key) {
     s.owner_gen32 = 0;
     s.fetch_start_ms.store(now, std::memory_order_relaxed);
     s.gen.fetch_add(1, std::memory_order_release);  // even: coherent
-    if (locked) s.state.store(kStateFetching, std::memory_order_release);
+    s.state.store(kStateFetching, std::memory_order_release);
     return &s;
   }
   return nullptr;

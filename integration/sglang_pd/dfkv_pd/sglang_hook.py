@@ -76,14 +76,27 @@ class _PatchingLoader(importlib.abc.Loader):
 
 
 class _Finder(importlib.abc.MetaPathFinder):
+    def __init__(self):
+        self._active = False
+
     def find_spec(self, fullname, path, target=None):
-        if fullname != TARGET:
+        if fullname != TARGET or self._active:
             return None
-        spec = importlib.machinery.PathFinder.find_spec(fullname, path)
-        if spec is None or spec.loader is None:
+        self._active = True
+        try:
+            for finder in list(sys.meta_path):
+                if isinstance(finder, _Finder):
+                    continue
+                find_spec = getattr(finder, "find_spec", None)
+                if find_spec is None:
+                    continue
+                spec = find_spec(fullname, path, target)
+                if spec is not None and spec.loader is not None:
+                    spec.loader = _PatchingLoader(spec.loader)
+                    return spec
             return None
-        spec.loader = _PatchingLoader(spec.loader)
-        return spec
+        finally:
+            self._active = False
 
 
 def install_import_hook() -> None:

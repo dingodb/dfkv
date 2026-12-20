@@ -1946,6 +1946,7 @@ RdmaTransport::AcquireResult RdmaTransport::Acquire(
 
   std::vector<std::pair<void*, size_t>> pools;
   std::vector<Conn*> stale;
+  std::vector<Conn*> device_stale_reaped;
   std::vector<Conn*> session_reaped;
   Conn* pooled = nullptr;
   bool snapshot_current = false;
@@ -1968,8 +1969,19 @@ RdmaTransport::AcquireResult RdmaTransport::Acquire(
               !current_peer ||
               candidate->peer_id != current_peer->peer_id ||
               candidate->peer_publication != current_peer->publication;
-          if (republished && candidate->lifecycle.RequestRetire()) {
-            stale.push_back(candidate);
+          const bool device_stale =
+              device_rebuild_ && candidate->rail_index < devs_.size() &&
+              (RailStale(candidate->rail_index) ||
+               candidate->ep.device_generation() !=
+                   rail_generation_[candidate->rail_index].load(
+                       std::memory_order_acquire));
+          if ((republished || device_stale) &&
+              candidate->lifecycle.RequestRetire()) {
+            if (republished) {
+              stale.push_back(candidate);
+            } else {
+              device_stale_reaped.push_back(candidate);
+            }
             pool_candidates.erase(pool_candidates.begin() +
                                   static_cast<std::ptrdiff_t>(i - 1));
           }
@@ -2023,6 +2035,8 @@ RdmaTransport::AcquireResult RdmaTransport::Acquire(
   for (Conn* conn : stale)
     Destroy(conn, rdma::RailCompletion::kAdmission);
   stale_publication_reaps_.fetch_add(stale.size(), std::memory_order_relaxed);
+  for (Conn* conn : device_stale_reaped)
+    Destroy(conn, rdma::RailCompletion::kAdmission);
   // Ended by the server: neither the rail nor the peer is at fault.
   for (Conn* conn : session_reaped)
     Destroy(conn, rdma::RailCompletion::kAdmission);
@@ -2945,6 +2959,25 @@ void RdmaTransport::Release(const std::string& node, Lane lane, Conn* c,
   MarkInactive(c);
   if (application_use_us) c->last_application_us = *application_use_us;
   CompleteRemoteLease(c, remote_outcome);
+  const auto is_device_stale = [&]() {
+    return device_rebuild_ && c->rail_index < devs_.size() &&
+           (RailStale(c->rail_index) ||
+            c->ep.device_generation() !=
+                rail_generation_[c->rail_index].load(
+                    std::memory_order_acquire));
+  };
+  if (is_device_stale()) {
+    if (c->credit_held) {
+      const uint64_t now = rdma::RailPolicy::NowMicros();
+      rail_policy_->Complete(c->lease,
+                             SampleLatency(now - c->lease_started_us,
+                                           c->lease_bytes),
+                             rdma::RailCompletion::kSuccess, now);
+      c->credit_held = false;
+    }
+    Destroy(c, rdma::RailCompletion::kAdmission);
+    return;
+  }
   bool refresh_ok = false;
   {
     // A superseded generation this connection held last: deregistered
@@ -2981,7 +3014,7 @@ void RdmaTransport::Release(const std::string& node, Lane lane, Conn* c,
     std::lock_guard<std::mutex> lk(mu_);
     publication_current = peer_topologies_->IsCurrent(
         node, c->peer_id, c->peer_publication);
-    if (publication_current) {
+    if (publication_current && !is_device_stale()) {
       auto& idle =
           lane == Lane::kControl ? control_pool_ : pool_;
       auto& v = idle[node];
