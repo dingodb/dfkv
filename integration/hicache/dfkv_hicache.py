@@ -3,7 +3,8 @@ dynamic). Zero-copy v1 path: hands raw host-buffer pointers from
 mem_pool_host.get_page_buffer_meta() straight to the DingoFS KV client (C ABI).
 
 Object keys use the shared binary, length-framed pool-key schema. MLA stores one
-replicated packed-latent object per page (only TP rank 0 writes); MHA stores
+packed object per page, shared by default or TP-local for non-replicated KV.
+The latter requires a confirmed single host pool. MHA stores
 separate K/V components per TP rank. Pipeline-parallel rank is always an
 explicit coordinate when enabled, so stages holding different layer slices do
 not collide. No delimiter rendering participates in storage identity.
@@ -71,14 +72,25 @@ _hot_config_lock = threading.Lock()
 _hot_config_users = 0
 
 
-def _acquire_hot_config(cfg: dict, rank: int) -> None:
-    """Add one live backend to the process-wide hot-config watcher."""
+def _acquire_hot_config(cfg: dict, rank: int) -> bool:
+    """Count only backends that actually acquired a watcher."""
     global _hot_config_users
     with _hot_config_lock:
         if _hot_config_users == 0:
             _hot_config.register("access_log", _access_log_apply_hot)
-            _hot_config.start(cfg, tp_rank=rank)
+            previous = _hot_config._watcher
+            try:
+                watcher = _hot_config.start(cfg, tp_rank=rank)
+            except Exception:
+                # start() publishes its singleton before Thread.start(). A
+                # failed first launch must not poison the next acquisition.
+                if previous is None and _hot_config._watcher is not None:
+                    _hot_config.stop()
+                raise
+            if watcher is None:
+                return False
         _hot_config_users += 1
+        return True
 
 
 def _release_hot_config() -> None:
@@ -1311,6 +1323,67 @@ def _with_retain_scope(method):
     return wrapper
 
 
+def _storage_io(method, *, setup=False, device=False):
+    """Keep the client alive for the whole call, including post-write TTL."""
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        lock = self._operation_lock()
+        with lock:
+            self._check_open()
+            if self._tp_sharded_mla and not setup:
+                if not self._layout_confirmed:
+                    raise RuntimeError(
+                        "layout not confirmed: waiting for on_host_pools_registered()")
+                if device:
+                    raise RuntimeError("non-replicated MLA requires host transfers")
+            self._inflight_io += 1
+        failed = False
+        try:
+            return method(self, *args, **kwargs)
+        except Exception:
+            failed = True
+            raise
+        finally:
+            with lock:
+                self._inflight_io -= 1
+                drain = self._close_requested and self._inflight_io == 0
+            if drain:
+                try:
+                    self.close()
+                except Exception:
+                    if not (failed or self._invalid_reason):
+                        raise
+                    _log.exception("dfkv: cleanup failed after HiCache rejection")
+    return wrapper
+
+
+def _device_io(method):
+    return _storage_io(method, device=True)
+
+
+def _storage_setup(method):
+    return _storage_io(method, setup=True)
+
+
+def _pool_registration(method):
+    """Serialize primary-pool identity checks, probing and publication."""
+    @_storage_setup
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        if not self._tp_sharded_mla:
+            return method(self, *args, **kwargs)
+        # A probe may block. Keep unrelated I/O and close() independent,
+        # and recheck after waiting for a previous registration.
+        with self._registration_lock:
+            with self._operation_lock():
+                self._check_open()
+            try:
+                return method(self, *args, **kwargs)
+            except Exception as exc:
+                self._reject_layout(str(exc))
+    return wrapper
+
+
 class DfkvHiCache(HiCacheStorage):
     # Defaults for instances built without __init__ (tests, subclasses).
     _has_retain = False
@@ -1318,6 +1391,12 @@ class DfkvHiCache(HiCacheStorage):
     _retain_tls = threading.local()
     _pending_retain = None
     _closed = False
+    _close_requested = False
+    _inflight_io = 0
+    _invalid_reason = None
+    _io_lock = None
+    _tp_sharded_mla = False
+    _layout_confirmed = False
     _hot_config_acquired = False
     _renew_thread = None
 
@@ -1330,6 +1409,7 @@ class DfkvHiCache(HiCacheStorage):
     supports_dcp_storage = True
 
     def __init__(self, storage_config: HiCacheStorageConfig, kwargs: Optional[dict] = None):
+        self._io_lock = threading.Lock()
         self._renew_lock = threading.Lock()
         self._closed = False
         self._hot_config_acquired = False
@@ -1343,6 +1423,60 @@ class DfkvHiCache(HiCacheStorage):
             except Exception:
                 _log.exception("dfkv: failed to clean up partial HiCache initialization")
             raise
+
+    def _validate_writer_config(self, config, attn_tp_rank):
+        """Check the controller's routing before starting any native resources."""
+        replicated = getattr(config, "rank_replicated", None)
+        writer = getattr(config, "is_storage_writer", None)
+        override = getattr(config, "storage_writer_override", None)
+
+        def reject(reason):
+            raise ValueError(
+                f"dfkv unsupported HiCache writer configuration: {reason} "
+                f"(tp_rank={self.tp_rank}, tp_size={self.tp_size}, "
+                f"pcp={self.pcp_rank}/{self.pcp_size}, dcp={self.dcp_rank}/{self.dcp_size}, "
+                f"pp={self.pp_rank}/{self.pp_size}, is_mla_model={self.is_mla}, "
+                f"attn_tp_rank={attn_tp_rank}, rank_replicated={replicated!r}, "
+                f"is_storage_writer={writer!r}, storage_writer_override={override!r})")
+
+        if not 0 <= self.tp_rank < self.tp_size:
+            reject("invalid TP coordinates")
+        if replicated is not None and not isinstance(replicated, bool):
+            reject("rank_replicated must be a boolean or None")
+        if getattr(config, "kv_sharded_store", False):
+            reject("kv_sharded_store=True requires page placement support")
+        if override is not None:
+            reject("explicit storage_writer_override requires writer routing support")
+        for field in ("unified_suffixes", "unified_chunk_spans"):
+            if getattr(config, field, None) is not None:
+                reject(f"{field} requires unified chunk keys")
+        if replicated is True and not self.is_mla and self.tp_size > 1:
+            reject("replicated non-MLA pages have no verified shared layout")
+        if replicated is False and writer is False:
+            reject("a non-replicated shard requires its local writer")
+        if replicated is False and self.is_mla:
+            if self.pcp_size > 1:
+                reject("non-replicated MLA with Prefill-CP")
+            if self.tp_size > 1:
+                if (self.pp_size != 1 or self.pp_rank != 0 or self.dcp_size != 1
+                        or getattr(config, "dcp_size", 1) != 1
+                        or getattr(config, "attn_cp_size", 1) != 1
+                        or attn_tp_rank not in (None, self.tp_rank)
+                        or self._pp_share or self._device_direct_requested
+                        or getattr(config, "should_split_heads", False)):
+                    reject("non-replicated MLA requires TP-only packed host KV "
+                           "without pp_share_boundaries, bypass or should_split_heads")
+                self._tp_sharded_mla = True
+                self._registration_lock = threading.Lock()
+                self._mla_replica_writer = True
+        # SGLang can call every replicated Prefill-CP copy. Only CP rank 0
+        # persists the shared primary page. Auxiliary shards elect separately.
+        cp_duplicate = (self.is_mla and self.pcp_size > 1 and self.pcp_rank != 0
+                        and self.prefill_cp_storage_layout == "replicated"
+                        and self.tp_rank == 0 and attn_tp_rank in (None, 0)
+                        and writer is True and not self._mla_replica_writer)
+        if writer is not None and writer != self._mla_replica_writer and not cp_duplicate:
+            reject(f"controller disagrees with local writer={self._mla_replica_writer}")
 
     def _initialize(self, storage_config: HiCacheStorageConfig,
                     kwargs: Optional[dict] = None) -> None:
@@ -1389,7 +1523,7 @@ class DfkvHiCache(HiCacheStorage):
             _log.warning(
                 "dfkv: SGLang's parallel context is %s; storage "
                 "coordinates pcp=%d/%d (from %s) dcp=%d/%d (from %s); the "
-                "MLA writer is elected by tp_rank=%d because attn_tp_rank "
+                "fallback TP coordinate is tp_rank=%d because attn_tp_rank "
                 "is unknown", context,
                 self.pcp_rank, self.pcp_size,
                 self._coordinate_sources.get("pcp"),
@@ -1453,6 +1587,7 @@ class DfkvHiCache(HiCacheStorage):
         self.pp_size = int(getattr(storage_config, "pp_size", 1))
         self.enable_pp = self.pp_size > 1
         self._pp_share = _pp_share_edges(cfg.get("pp_share_boundaries"))
+        self._validate_writer_config(storage_config, attn_tp_rank)
         self._pp_share_hybrid = False
         self._pp_share_full_attn_ids = None
         self._pp_share_kda_ids = None
@@ -1493,6 +1628,9 @@ class DfkvHiCache(HiCacheStorage):
             or bool(getattr(storage_config, "is_hybrid_ssm", False))
             or _detect_hybrid_from_model_config(cfg)
         )
+        if self._tp_sharded_mla and self._is_hybrid_model:
+            raise ValueError("rank_replicated=False requires a single packed MLA pool, "
+                             "hybrid models are unsupported")
         # One-shot guard for the logical-anchor notice (V4/DSA models whose
         # primary "kv" pool holds no host buffer — see _note_logical_anchor_once).
         self._anchor_notice_printed = False
@@ -1502,8 +1640,7 @@ class DfkvHiCache(HiCacheStorage):
         # Hot-reload: a background watcher lets ops flip access_log (and future
         # observability knobs) live via a control file — no SGLang restart. Only
         # zero-correctness-impact knobs are hot; structural/native knobs are not.
-        _acquire_hot_config(cfg, self.tp_rank)
-        self._hot_config_acquired = True
+        self._hot_config_acquired = _acquire_hot_config(cfg, self.tp_rank)
         self._alog_tag = (
             f"r{self.tp_rank}-p{self.physical_rank}"
             if self.physical_rank is not None
@@ -1800,18 +1937,47 @@ class DfkvHiCache(HiCacheStorage):
                 "physical_rank": self.physical_rank,
             })
 
+    def _operation_lock(self):
+        if self._io_lock is None:  # instances created via __new__
+            return vars(self).setdefault("_io_lock", threading.Lock())
+        return self._io_lock
+
+    def _check_open(self):
+        """Called with the operation lock held. Preserve the first error."""
+        if self._invalid_reason:
+            raise ValueError(self._invalid_reason)
+        if self._close_requested or self._closed:
+            raise RuntimeError("HiCache storage is closing or closed")
+
+    def _reject_layout(self, reason):
+        with self._operation_lock():
+            if not self._invalid_reason:
+                self._invalid_reason = reason or "invalid non-replicated MLA layout"
+            self._close_requested = True
+        raise ValueError(self._invalid_reason)
+
     def close(self) -> None:
         """After foreground I/O drains, the first caller owns shutdown.
         Repeated calls return immediately, including calls from a worker.
         """
         # A daemon suspended during interpreter teardown may still be in C.
-        if sys.is_finalizing() or self._closed:
+        if sys.is_finalizing():
             return
-        with self._renew_lock:
+        with self._operation_lock():
             if self._closed:
                 return
+            self._close_requested = True
+            if self._inflight_io:
+                return
             self._closed = True
+        with self._renew_lock:
             q, self._renew_q = self._renew_q, None
+        # The watcher never touches the handle. Release our reference even
+        # if a worker cannot confirm exit and we must retain native memory.
+        if self._hot_config_acquired:
+            self._hot_config_acquired = False
+            with contextlib.suppress(Exception):
+                _release_hot_config()
 
         # Never join under the submission lock. Ask both pollers to stop
         # before waiting for any background user of the native client.
@@ -1838,10 +2004,6 @@ class DfkvHiCache(HiCacheStorage):
 
     def _finish_close(self) -> None:
         self._poller = self._peer_lat_poller = None
-        if getattr(self, "_hot_config_acquired", False):
-            self._hot_config_acquired = False
-            with contextlib.suppress(Exception):
-                _release_hot_config()
         with contextlib.suppress(Exception):
             if self._replay_trace:
                 self._replay_trace.close()
@@ -1912,6 +2074,7 @@ class DfkvHiCache(HiCacheStorage):
                     self._marker_scratch = scratch
         return scratch, ctypes.addressof(scratch) + (0 if put else 1)
 
+    @_storage_setup
     def register_memory(self, base: int, size: int) -> bool:
         """Register one host/device MR, returning False on native rejection."""
         if not base or not size:
@@ -2182,7 +2345,60 @@ class DfkvHiCache(HiCacheStorage):
                 "to avoid an oversized RDMA connection class",
                 name, smallest, min_block, recommended)
 
+    def _check_sharded_pool(self, pool, name="kv"):
+        # Check the outer pool before unwrapping its anchor. Interleaved
+        # wrappers can forward the entire layout of an ordinary MLA pool.
+        if name not in ("kv", "__default__") or (
+                self.mem_pool_host is not None and pool is not self.mem_pool_host):
+            raise ValueError(f"non-replicated MLA requires one primary host pool, got {name!r}")
+        if (getattr(pool, "layout", None) not in ("page_first", "page_first_direct")
+                or int(getattr(pool, "page_size", 0)) <= 0
+                or any("interleave" in cls.__name__.lower() for cls in type(pool).__mro__)
+                or any(hasattr(pool, attr) for attr in (
+                    "anchor_entry", "entries", "host_pool", "owned_storage_pages",
+                    "placement", "shard_rank", "shard_size", "v_buffer",
+                    "conv_state_elem_sizes", "index_k_with_scale_buffer"))):
+            raise ValueError(f"non-replicated MLA requires a packed page-first host pool, "
+                             f"got {type(pool).__name__} layout={getattr(pool, 'layout', None)!r}")
+
+    def _host_page_meta(self, pool, indices, pages):
+        meta = pool.get_page_buffer_meta(indices)
+        if self._tp_sharded_mla:
+            # Logical anchors use one-byte markers. A TP-local page must
+            # always have physical KV, including after initial registration.
+            try:
+                ptrs, sizes = meta
+                page_bytes = getattr(self, "_shard_page_bytes", None)
+                valid = (len(ptrs) == len(sizes) == pages
+                         and all(int(p) > 0 for p in ptrs)
+                         and all(int(n) > 0 if page_bytes is None else int(n) == page_bytes
+                                 for n in sizes))
+            except (TypeError, ValueError, OverflowError):
+                valid = False
+            if not valid:
+                self._reject_layout("non-replicated MLA requires one valid buffer per page")
+        return meta
+
+    def _probe_host_page(self, pool):
+        if int(getattr(pool, "page_size", 1)) <= 0:
+            raise RuntimeError("pool page_size must be positive")
+        span = _l3_page_span(pool)
+        if span <= 0:
+            raise RuntimeError("pool logical page span must be positive")
+        try:
+            import torch
+            indices = torch.arange(span, dtype=torch.int64)
+        except (ImportError, AttributeError):
+            indices = list(range(span))
+        meta = self._host_page_meta(pool, indices, 1)
+        if self._tp_sharded_mla:
+            self._shard_page_bytes = int(meta[1][0])
+        return meta
+
+    @_pool_registration
     def register_mem_pool_host(self, mem_pool_host):
+        if self._tp_sharded_mla:
+            self._check_sharded_pool(mem_pool_host)
         # SGLang registers the hybrid stack's anchor pool here
         # (storage_host_pool = mem_pool_host.anchor_entry.host_pool) and then
         # every entry, the anchor included, through register_mem_host_pool_v2.
@@ -2207,11 +2423,8 @@ class DfkvHiCache(HiCacheStorage):
                 raise RuntimeError(
                     "pp_share_boundaries needs a one-object MLA primary pool")
             self._note_pp_share_pool("kv", mem_pool_host)
-        if self.transport_mode == "rdma":
-            import torch
-            indices = torch.arange(
-                _l3_page_span(mem_pool_host), dtype=torch.int64)
-            meta = mem_pool_host.get_page_buffer_meta(indices)
+        if self._tp_sharded_mla or self.transport_mode == "rdma":
+            meta = self._probe_host_page(mem_pool_host)
             if not _meta_has_no_layout(meta):
                 check_sizes = self._pp_share_post_split_sizes("kv", meta[1])
                 self._validate_pool_object_sizes(
@@ -2250,10 +2463,15 @@ class DfkvHiCache(HiCacheStorage):
         # is a layout this mapping does not describe.
         return len({int(size) for size in sizes}) == 1
 
+    @_pool_registration
     def register_mem_host_pool_v2(self, host_pool, host_pool_name):
+        name = str(host_pool_name)
+        if self._tp_sharded_mla:
+            if self.mem_pool_host is None:
+                raise ValueError("register the primary MLA host pool before v2 pools")
+            self._check_sharded_pool(host_pool, name)
         if not hasattr(self, "registered_pools"):
             self.registered_pools = {}
-        name = str(host_pool_name)
         self._check_pool_dcp(host_pool, f"HiCache host pool {name!r}")
         if name in ("kv", "__default__") and getattr(
                 self, "_pp_layers", None) is None:
@@ -2271,19 +2489,7 @@ class DfkvHiCache(HiCacheStorage):
             self._pool_replicated = {}
         stage_local = False
         try:
-            page_size = int(getattr(host_pool, "page_size", 1))
-            if page_size <= 0:
-                raise RuntimeError("pool page_size must be positive")
-            span = _l3_page_span(host_pool)
-            if span <= 0:
-                raise RuntimeError("pool logical page span must be positive")
-            try:
-                import torch as _t
-                arange = getattr(_t, "arange")
-                indices = arange(span, dtype=_t.int64)
-            except (ImportError, AttributeError):
-                indices = list(range(span))
-            meta = host_pool.get_page_buffer_meta(indices)
+            meta = self._probe_host_page(host_pool)
             if _meta_has_no_layout(meta):
                 if getattr(self, "_pp_share", None):
                     raise RuntimeError(
@@ -2353,15 +2559,9 @@ class DfkvHiCache(HiCacheStorage):
                 names = ["k", "v"]
                 replicated = False
             elif count == 1:
-                # One object per page: the packed single-buffer layout. It is
-                # the same on every TP rank only for an MLA model, whose
-                # attention state is not split by heads. Elsewhere a single
-                # buffer can hold this rank's heads (the sparse index-K pool
-                # of an MHA model splits its heads over TP): stored under one
-                # replicated key, every rank would overwrite the others' and
-                # read a different rank's heads back at the same size.
+                # A packed object may still contain this rank's shard.
                 names = ["all"]
-                replicated = self.is_mla
+                replicated = self.is_mla and not self._tp_sharded_mla
             else:
                 raise RuntimeError(
                     f"ambiguous {count}-component pool without layout metadata")
@@ -2426,8 +2626,11 @@ class DfkvHiCache(HiCacheStorage):
                 if registered else "no backing buffer found")
 
     # --- L2-bypass (device-direct write) -------------------------------------
+    @_storage_setup
     def supports_device_transfer(self) -> bool:
         """Return whether required device-direct transfer remains safe to use."""
+        if self._tp_sharded_mla:
+            return False
         if getattr(self, "_device_registration_failed", False):
             return False
         if getattr(self, "_pp_share", None):
@@ -2535,6 +2738,7 @@ class DfkvHiCache(HiCacheStorage):
         return bool(getattr(self, "_device_direct_requested", False)
                     or getattr(self, "_device_direct_used", False))
 
+    @_pool_registration
     def register_mem_pool_device(self, mem_pool_device):
         """Register the primary GPU KV pool; bypass makes every MR required."""
         from sglang.srt.mem_cache.device_page_meta import device_pool_regions
@@ -2639,8 +2843,11 @@ class DfkvHiCache(HiCacheStorage):
         self._pool_component_names[key] = layout[0]
         self._pool_replicated[key] = layout[1]
 
+    @_pool_registration
     def register_mem_pool_device_sidecar(self, name, device_pool):
         """Register a DSA sidecar GPU pool, strictly in requested bypass mode."""
+        if self._tp_sharded_mla:
+            raise ValueError("non-replicated MLA does not support draft or sidecar pools")
         from sglang.srt.mem_cache.device_page_meta import sidecar_device_pool_regions
 
         key = str(name)
@@ -2666,8 +2873,11 @@ class DfkvHiCache(HiCacheStorage):
                 f"registered {registered} sidecar device region(s)"
                 if registered else "no sidecar device buffer registered")
 
+    @_pool_registration
     def register_mem_pool_device_draft(self, mem_pool_device_draft):
         """Register the draft GPU KV pool, strictly in requested bypass mode."""
+        if self._tp_sharded_mla:
+            raise ValueError("non-replicated MLA does not support draft or sidecar pools")
         from sglang.srt.mem_cache.device_page_meta import device_pool_regions
 
         with access_log("register_mem_pool_device_draft",
@@ -2692,8 +2902,11 @@ class DfkvHiCache(HiCacheStorage):
                 f"registered {registered} draft device region(s)"
                 if registered else "no draft device buffer registered")
 
+    @_pool_registration
     def register_mem_pool_device_draft_sidecar(self, mem_pool_device_draft):
         """Register the draft DSA indexer GPU pool in device-direct mode."""
+        if self._tp_sharded_mla:
+            raise ValueError("non-replicated MLA does not support draft or sidecar pools")
         from sglang.srt.mem_cache.device_page_meta import sidecar_device_pool_regions
 
         name = "draft_indexer"
@@ -2717,6 +2930,7 @@ class DfkvHiCache(HiCacheStorage):
                 f"registered {registered} draft indexer region(s)"
                 if registered else "no draft indexer buffer registered")
 
+    @_device_io
     def _draft_sidecar_device_set(self, keys, device_indices):
         """Best-effort device-direct SG put of the DSA draft's indexer sidecar (the
         `draft_indexer` namespace), or None when no draft sidecar is registered (a
@@ -2732,6 +2946,7 @@ class DfkvHiCache(HiCacheStorage):
         except Exception:
             return [False] * len(keys)
 
+    @_device_io
     def _draft_sidecar_device_get(self, keys, device_indices):
         """Read twin of _draft_sidecar_device_set: RDMA the DSA draft indexer straight
         into its GPU buffer, or None when no draft sidecar is registered."""
@@ -2781,7 +2996,7 @@ class DfkvHiCache(HiCacheStorage):
         components = self._kv_components()
         frames = self._key_frames(
             self._pool_id("kv", len(components), device),
-            tuple(components), self.is_mla)
+            tuple(components), self.is_mla and not self._tp_sharded_mla)
         return _keys_from_frames(frames, page_hash)
 
     def _shard(self, replicated: bool, layers=None, tp_override=None) -> tuple:
@@ -2849,10 +3064,17 @@ class DfkvHiCache(HiCacheStorage):
                 f"layer; refusing to build keys that collide across stages")
         return layers
 
+    @_storage_setup
     def on_host_pools_registered(self) -> None:
         """SGLang's initial pool registration is over (a hook of newer SGLang
         builds): settle how a PP stage is named now, failing at startup
         rather than at the first key."""
+        if self._tp_sharded_mla:
+            with self._registration_lock, self._operation_lock():
+                self._check_open()
+                if self.mem_pool_host is None:
+                    raise RuntimeError("on_host_pools_registered requires a primary host pool")
+                self._layout_confirmed = True
         if self.enable_pp:
             self._stage_key()
 
@@ -3467,6 +3689,7 @@ class DfkvHiCache(HiCacheStorage):
         # A replicated (one-object) draft is written by the replica writer.
         return layout[0] != 1 or self._rank_writes_kv()
 
+    @_storage_io
     def retain_owns_objects(self) -> bool:
         """Whether this rank writes any object and so must vote on a TTL.
 
@@ -3523,6 +3746,7 @@ class DfkvHiCache(HiCacheStorage):
     # than a tenth of a long TTL.
     _PRECHECK_REUSE_MAX_S = 30.0
 
+    @_storage_io
     def retain_precheck(self, keys, extra_info=None) -> int:
         """TTL this rank admits for the whole prefix ``keys``, without a write.
 
@@ -3567,6 +3791,7 @@ class DfkvHiCache(HiCacheStorage):
             self._warn_retain("retention precheck", e)
         return 0
 
+    @_storage_io
     def batch_touch(self, keys, extra_info=None) -> None:
         """Renew retention of pages served from device/host memory.
 
@@ -3808,18 +4033,20 @@ class DfkvHiCache(HiCacheStorage):
             [out[i] == 1 for i in range(len(sks))], len(keys), sub)
 
     # --- zero-copy v1 batch path (the one the controller calls) ---
+    @_storage_io
+    @_with_retain_scope
     def batch_set_v1(self, keys, host_indices, extra_info=None) -> List[bool]:
         n = len(keys)
         with _tracing.span("batch_set_v1", n) as _sp, \
                 access_log("batch_set_v1", lambda: f"{self._alog_tag} {n} keys") as r:
             # MLA latent is replicated only within one attention-TP subgroup.
             # PCP/DCP shards elect an independent writer per physical coordinate.
-            if self.is_mla and not self._mla_replica_writer:
+            if not self._rank_writes_kv():
                 r.result = "backup_skip"
                 if _sp:
                     _sp.attrs = {"dfkv.backup_skip": True}
                 return [True] * n
-            meta = self.mem_pool_host.get_page_buffer_meta(host_indices)
+            meta = self._host_page_meta(self.mem_pool_host, host_indices, n)
             if _meta_has_no_layout(meta):
                 # Primary "kv" pool is a *logical anchor* holding no KV buffer
                 # (V4/DSA-compressed models, e.g. GLM-5.2: SGLang registers a
@@ -4070,6 +4297,8 @@ class DfkvHiCache(HiCacheStorage):
             todo = failed
         return present, recovered
 
+    @_device_io
+    @_with_retain_scope
     def batch_set_v1_device(self, keys, device_indices, extra_info=None) -> List[bool]:
         """L2-bypass write-through: RDMA a page straight from its GPU KV slots to L3
         (no D2H staging). Mirrors batch_set_v1 but the page payload is gathered from
@@ -4086,7 +4315,7 @@ class DfkvHiCache(HiCacheStorage):
                            lambda: f"{self._alog_tag} {n} keys") as r:
             # MLA latent is replicated only within one attention-TP subgroup.
             # PCP/DCP shards elect an independent writer per physical coordinate.
-            if self.is_mla and not self._mla_replica_writer:
+            if not self._rank_writes_kv():
                 r.result = "backup_skip"
                 if _sp:
                     _sp.attrs = {"dfkv.backup_skip": True}
@@ -4170,6 +4399,7 @@ class DfkvHiCache(HiCacheStorage):
             or (status is not None and status[i] == _ST_LENGTH_MISMATCH)])
         return [out_hit[i] for i in range(n)], [int(out_len[i]) for i in range(n)]
 
+    @_device_io
     def batch_get_v1_device(self, keys, device_indices, extra_info=None) -> List[bool]:
         """L2-bypass on-demand read: RDMA a page's stored blob straight INTO its
         GPU KV slots (no host staging). The read twin of batch_set_v1_device.
@@ -4219,11 +4449,12 @@ class DfkvHiCache(HiCacheStorage):
                                  seconds=dur)
             return res
 
+    @_storage_io
     def batch_get_v1(self, keys, host_indices, extra_info=None) -> List[bool]:
         n = len(keys)
         with _tracing.span("batch_get_v1", n) as _sp, \
                 access_log("batch_get_v1", lambda: f"{self._alog_tag} {n} keys") as r:
-            meta = self.mem_pool_host.get_page_buffer_meta(host_indices)
+            meta = self._host_page_meta(self.mem_pool_host, host_indices, n)
             if _meta_has_no_layout(meta):
                 # Load the one-byte anchors only on this actual read path.
                 # EXISTS remains non-promoting. Each native GET destination is
@@ -4315,6 +4546,7 @@ class DfkvHiCache(HiCacheStorage):
                    "native_results": native_results},
             refresh=refresh, result=result)
 
+    @_storage_io
     def batch_exists(self, keys, extra_info=None) -> int:
         return self._kv_prefix(keys)
 
@@ -4523,6 +4755,8 @@ class DfkvHiCache(HiCacheStorage):
             for tr in transfers:
                 name = str(tr.name)
                 keys = tr.keys or []
+                if self._tp_sharded_mla and _is_device_transfer(tr):
+                    raise RuntimeError("non-replicated MLA requires host transfers")
                 # Only rank 0 writes physically replicated pools. A follower must
                 # still write rank-sharded state: MHA K/V shards and recurrent
                 # temporal/conv components hold different bytes on every rank.
@@ -4682,7 +4916,7 @@ class DfkvHiCache(HiCacheStorage):
                         chunked_mamba_pools.append(name)
                     continue
                 if not logical:
-                    meta = pool.get_page_buffer_meta(tr.host_indices)
+                    meta = self._host_page_meta(pool, tr.host_indices, len(keys))
                     if _meta_has_no_layout(meta):
                         # Late no-layout declaration: the pool registered with a
                         # physical-looking probe but now reports "no host buffer".
@@ -4746,6 +4980,8 @@ class DfkvHiCache(HiCacheStorage):
                 results[name] = self._fold(flat[start:end], nkeys, sub)
             return results, io
 
+    @_storage_io
+    @_with_retain_scope
     def batch_set_v2(self, transfers, extra_info=None) -> dict:
         nkeys = sum(len(tr.keys or []) for tr in (transfers or []))
         with _tracing.span("batch_set_v2", nkeys) as _sp, \
@@ -4771,6 +5007,7 @@ class DfkvHiCache(HiCacheStorage):
                     nbytes=io.nbytes, seconds=io.seconds)
             return res
 
+    @_storage_io
     def batch_get_v2(self, transfers, extra_info=None) -> dict:
         nkeys = sum(len(tr.keys or []) for tr in (transfers or []))
         with _tracing.span("batch_get_v2", nkeys) as _sp, \
@@ -4794,7 +5031,7 @@ class DfkvHiCache(HiCacheStorage):
         Returns (per_page_bools, _V2Io). MLA backup_skip on non-zero TP
         rank (replicated latent) short-circuits to all-True, no I/O."""
         n = len(keys)
-        if self.is_mla and not self._mla_replica_writer:
+        if not self._rank_writes_kv():
             return [True] * n, _V2Io(0, 0.0, (), 0)
         from sglang.srt.mem_cache.device_page_meta import (
             get_device_page_buffer_meta,
@@ -4914,7 +5151,7 @@ class DfkvHiCache(HiCacheStorage):
         yields its per-layer page-row segments from the registered sidecar device
         pool. Returns (per_page_bools, _V2Io); no I/O on a replica follower."""
         n = len(keys)
-        if self.is_mla and not self._mla_replica_writer:
+        if not self._rank_writes_kv():
             return [True] * n, _V2Io(0, 0.0, (), 0)
         from sglang.srt.mem_cache.device_page_meta import (
             get_device_sidecar_page_buffer_meta,
@@ -4966,6 +5203,8 @@ class DfkvHiCache(HiCacheStorage):
             components, replicated)
         return _keys_from_frames(frames, page_hash)
 
+    @_device_io
+    @_with_retain_scope
     def batch_set_v1_device_draft(self, keys, device_indices, extra_info=None) -> List[bool]:
         """Best-effort device-direct SG put of the EAGLE draft KV pages (task 6):
         RDMA straight from the draft GPU pool's slots (the same slots the target
@@ -5002,6 +5241,7 @@ class DfkvHiCache(HiCacheStorage):
                 r.result += f" +indexer {sum(side)}/{n}"
             return res
 
+    @_device_io
     def batch_get_v1_device_draft(self, keys, device_indices, extra_info=None) -> List[bool]:
         """Best-effort device-direct SG get of the EAGLE draft KV pages (task 6):
         RDMA straight INTO the draft GPU pool's slots. Read twin of
@@ -5033,6 +5273,8 @@ class DfkvHiCache(HiCacheStorage):
                 r.result += f" +indexer {sum(side)}/{n}"
             return res
 
+    @_device_io
+    @_with_retain_scope
     def batch_set_v2_device(
         self, kv_keys, kv_device_indices, sidecar_transfers, extra_info=None
     ) -> dict:
@@ -5104,6 +5346,7 @@ class DfkvHiCache(HiCacheStorage):
                 _sp.bytes = kv_io.nbytes + side_bytes
             return results
 
+    @_device_io
     def batch_get_v2_device(
         self, kv_keys, kv_device_indices, sidecar_transfers, extra_info=None
     ) -> dict:
@@ -5154,6 +5397,7 @@ class DfkvHiCache(HiCacheStorage):
                 _sp.bytes = kv_io.nbytes + side_bytes
             return results
 
+    @_storage_io
     def batch_exists_v2(self, keys, pool_transfers=None, extra_info=None):
         total = len(keys)
         trace = self._replay_trace
@@ -5283,6 +5527,7 @@ class DfkvHiCache(HiCacheStorage):
             return result
 
     # --- required abstract methods (non zero-copy / introspection) ---
+    @_storage_io
     def exists(self, key) -> bool:
         subkeys = self._keys(key)
         with access_log(
@@ -5301,6 +5546,7 @@ class DfkvHiCache(HiCacheStorage):
             r.result = "found" if found else "not_found"
             return found
 
+    @_storage_io
     def set(self, key, value=None, target_location=None, target_sizes=None) -> bool:
         nbytes = 0
         self._require_single_object_page("set")
@@ -5333,6 +5579,7 @@ class DfkvHiCache(HiCacheStorage):
             r.result = "ok" if ok else "fail"
             return ok
 
+    @_storage_io
     def get(self, key, target_location=None, target_sizes=None):
         """Read a generic host page using the exact binary object key."""
         nbytes = 0
@@ -5356,6 +5603,7 @@ class DfkvHiCache(HiCacheStorage):
             r.result = "hit" if rc == 1 else "miss"
             return target_location if rc == 1 else None
 
+    @_storage_io
     def batch_set(self, keys, values=None, target_locations=None, target_sizes=None) -> bool:
         n = len(keys)
         with access_log("batch_set", lambda: f"{self._alog_tag} {n} keys") as r:
@@ -5368,6 +5616,7 @@ class DfkvHiCache(HiCacheStorage):
             r.result = f"ok {sum(oks)}/{n}"
             return all(oks)
 
+    @_storage_io
     def batch_get(self, keys, target_locations=None, target_sizes=None):
         n = len(keys)
         with access_log("batch_get", lambda: f"{self._alog_tag} {n} keys") as r:
@@ -5377,9 +5626,3 @@ class DfkvHiCache(HiCacheStorage):
             res = [self.get(k, t) for k, t in zip(keys, target_locations)]
             r.result = f"hits={sum(1 for x in res if x is not None)}/{n}"
             return res
-
-
-for _name in ("batch_set_v1", "batch_set_v1_device", "batch_set_v2",
-              "batch_set_v2_device", "batch_set_v1_device_draft"):
-    setattr(DfkvHiCache, _name, _with_retain_scope(getattr(DfkvHiCache, _name)))
-del _name
