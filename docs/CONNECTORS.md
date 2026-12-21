@@ -99,6 +99,12 @@ tp_rank=..,ver=<lib>`（无 `role`——HiCache 是前缀 L3 缓存，无生产/
 | `DFKV_CUDA_PINNED_POOL_BYTES` | 64 MiB（67108864） | 按进程允许的 CUDA pinned host memory / memlock 设置 | vLLM CUDA GET publication 的进程级 bounce pool 预算。取正十进制字节数，最大 4 GiB；预算向下取整为完整 slot，且至少容纳一个 slot、最多 4096 个。非法或与 slot 不兼容的组合告警并回退整组默认值。slot 按需创建，因此实际 pinned high-water 不超过取整后的预算。 |
 | `DFKV_CUDA_PINNED_SLOT_BYTES` | 4 MiB（4194304） | 保持能容纳常见单块；不必按最大 payload 预分配 | 固定 publication slot 大小，取 4 KiB–64 MiB 的正十进制字节数。非法值告警并回退默认 sizing。大 payload 按 slot 大小分块发布，不要求一个 payload 对应一个 slot。 |
 
+server 的 `--rdma-dev` 还接受 `wire=local` 条目（仅 server）：`wire` 是上报 MDS、
+供 client 在 bootstrap 中请求的名称，`local` 是本机 discovery、端口探测和 QP/MR
+使用的实际 HCA。它用于 P800 `ib7…` 与 B300 `ib8…` 这类同 fabric、异机不同名
+的多轨部署；wire/local 顺序固定，空项、重复项和超长 wire 名均 fail-closed。
+client 的 `DFKV_RDMA_DEV` 不写 `=`，仍配置本端实际使用的 wire 名。
+
 **当前协商数据面**：inline PUT 仍使用 `RDMA_WRITE_WITH_IMM`；
 超阈 PUT 在 `kLeasePut` 返回 exact-MR 描述符后，将完整对象写入操作级租约。
 直接 scalar/SG GET 使用 `kPullRange` 返回的地址/rkey 发起 RDMA READ，

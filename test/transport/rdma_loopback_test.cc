@@ -158,6 +158,10 @@ class RdmaServerTestPeer {
   static size_t DefaultRail(const RdmaServer& server) {
     return server.DefaultRail();
   }
+  static size_t ResolveRail(const RdmaServer& server,
+                            const std::string& device) {
+    return server.RailIndexForDeviceName(device);
+  }
   static uint64_t RailSuspectPeers(const RdmaServer& server) {
     return server.rail_suspect_peers_;
   }
@@ -1389,6 +1393,82 @@ TEST(RdmaServerStartup, ExplicitInactiveRailRemainsInFixedTopology) {
   EXPECT_EQ(RdmaServerTestPeer::AnchorCount(server), 2u);
   EXPECT_EQ(RdmaServerTestPeer::RailStatsCount(server), 2u);
   EXPECT_EQ(RdmaServerTestPeer::RegisteredRailCount(server), 2u);
+  server.Stop();
+}
+
+TEST(RdmaServerStartup, WireAliasesKeepPeerAndLocalIdentitiesSeparate) {
+  ScopedEnv recv_segment("DFKV_RDMA_RECV_SEGMENT_SIZE", "1048576");
+  RdmaServer server(
+      [](uint8_t, const BlockKey&, uint64_t, uint64_t, const char*, uint64_t,
+         std::string*, size_t*) { return Status::kInvalid; },
+      kMaxMsg, "ib7_a=ib8_a,ib7_b=ib8_b");
+  EXPECT_EQ(server.DeviceNames(),
+            (std::vector<std::string>{"ib7_a", "ib7_b"}));
+  EXPECT_EQ(server.LocalDeviceNames(),
+            (std::vector<std::string>{"ib8_a", "ib8_b"}));
+  EXPECT_EQ(RdmaServerTestPeer::ResolveRail(server, "ib7_b"), 1u);
+  EXPECT_EQ(RdmaServerTestPeer::ResolveRail(server, "ib8_b"), 2u);
+
+  RdmaServerTestPeer::SetDiscovery(
+      &server,
+      [](const std::vector<std::string>& requested,
+         rdma::RdmaDiscoveryPolicy policy) {
+        EXPECT_EQ(requested,
+                  (std::vector<std::string>{"ib8_a", "ib8_b"}));
+        EXPECT_EQ(policy, rdma::RdmaDiscoveryPolicy::kAllowInactive);
+        rdma::RdmaDevInfo first;
+        first.name = "ib8_a";
+        first.active = true;
+        rdma::RdmaDevInfo second;
+        second.name = "ib8_b";
+        second.active = true;
+        rdma::RdmaDiscoveryResult result;
+        result.devices = {first, second};
+        return result;
+      });
+  std::vector<std::string> initialized;
+  RdmaServerTestPeer::SetInitializeAnchor(
+      &server,
+      [&initialized](const std::string& device, void*, size_t) {
+        initialized.push_back(device);
+        return std::make_unique<rdma::RcEndpoint>();
+      });
+
+  ASSERT_EQ(server.Start(0), Status::kOk);
+  EXPECT_EQ(server.DeviceNames(),
+            (std::vector<std::string>{"ib7_a", "ib7_b"}));
+  EXPECT_EQ(server.LocalDeviceNames(),
+            (std::vector<std::string>{"ib8_a", "ib8_b"}));
+  EXPECT_EQ(initialized, server.LocalDeviceNames());
+  EXPECT_EQ(RdmaServerTestPeer::AnchorCount(server), 2u);
+  EXPECT_EQ(RdmaServerTestPeer::RailStatsCount(server), 2u);
+  EXPECT_EQ(RdmaServerTestPeer::RegisteredRailCount(server), 2u);
+  server.Stop();
+}
+
+TEST(RdmaServerStartup, WireAliasesRejectMalformedAndDuplicateEntries) {
+  const std::vector<std::string> invalid = {
+      "=ib8_a", "ib7_a=", "ib7_a=ib8_a=extra",
+      "ib7_a=ib8_a,ib7_a=ib8_b", "ib7_a=ib8_a,ib7_b=ib8_a",
+  };
+  for (const auto& spec : invalid) {
+    RdmaServer server(
+        [](uint8_t, const BlockKey&, uint64_t, uint64_t, const char*, uint64_t,
+           std::string*, size_t*) { return Status::kInvalid; },
+        kMaxMsg, spec);
+    EXPECT_EQ(server.Start(0), Status::kIOError) << spec;
+    EXPECT_EQ(RdmaServerTestPeer::AnchorCount(server), 0u) << spec;
+    server.Stop();
+  }
+}
+
+TEST(RdmaServerStartup, WireAliasMustFitBootstrapFrame) {
+  RdmaServer server(
+      [](uint8_t, const BlockKey&, uint64_t, uint64_t, const char*, uint64_t,
+         std::string*, size_t*) { return Status::kInvalid; },
+      kMaxMsg, "ib7_name_too_long_for_frame=ib8_a");
+  EXPECT_EQ(server.Start(0), Status::kIOError);
+  EXPECT_EQ(RdmaServerTestPeer::AnchorCount(server), 0u);
   server.Stop();
 }
 

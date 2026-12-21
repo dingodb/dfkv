@@ -130,7 +130,10 @@ class RdmaServer {
   int port() const { return port_; }
   // Explicit-mode failures retain the complete requested order; diagnostic
   // probe evidence never replaces this with a partially discovered topology.
-  const std::vector<std::string>& DeviceNames() const { return anchor_devs_; }
+  // Names announced to peers/MDS. With wire=local aliases these differ from
+  // the local devices used for discovery and memory registration.
+  const std::vector<std::string>& DeviceNames() const { return wire_devs_; }
+  const std::vector<std::string>& LocalDeviceNames() const { return anchor_devs_; }
   // Fixed topology and successfully materialized anchors. Explicit startup is
   // fail-closed, so a running server has one initialized anchor per configured
   // rail; keeping both counts exposes startup/lifecycle truth independently.
@@ -408,6 +411,8 @@ class RdmaServer {
   // currently retry-peer suspect. Zero is returned when all are excluded; the
   // ordinary resolved-device admission checks still fail closed on that rail.
   size_t DefaultRail() const;
+  // Resolve a peer-facing wire name to the local anchor at the same index.
+  size_t RailIndexForDeviceName(const std::string& device) const;
   // Track per-connection Serve threads + their endpoints so Stop() can wake them
   // out of WaitComp and join them before the handler's owner is destroyed, and
   // so finished threads are reaped incrementally (see ReapDoneLocked).
@@ -522,7 +527,10 @@ class RdmaServer {
   // them. Auto mode anchors only the first ACTIVE local rail.
   std::vector<std::unique_ptr<rdma::RcEndpoint>> anchors_;
   std::mutex stop_mu_;  // serializes Quiesce() and the release in Stop()
-  std::vector<std::string> anchor_devs_;  // fixed resolved rail names
+  std::vector<std::string> anchor_devs_;  // fixed local rail names
+  std::vector<std::string> wire_devs_;  // peer/MDS names, aligned by index
+  bool has_rail_aliases_ = false;
+  std::string rail_alias_error_;
   std::vector<std::unique_ptr<RailStats>> rail_stats_;  // indexed with anchor_devs_
   // Per rail: peer IP addresses whose connection ended in RETRY_EXC or
   // RNR_RETRY_EXC in the last 30 s (dfkv_rdma_rail_retry_exhausted_peers).
