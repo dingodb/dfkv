@@ -241,19 +241,48 @@ RdmaServer::RdmaServer(Handler handler, size_t max_msg,
   rail_suspect_peers_ = RailSuspectPeerThreshold();
   config_dump::RecordResolved("DFKV_RDMA_DEV",
                               dev_name_.empty() ? "(auto)" : dev_name_);
-  // --rdma-dev accepts a comma list; every selected device gets a lifetime
-  // anchor in Start().
+  // --rdma-dev accepts a comma list. An optional wire=local entry keeps the
+  // peer/MDS identity stable across hosts with different local HCA names while
+  // discovery and MR registration continue to use the local device.
+  std::unordered_set<std::string> wire_seen;
+  std::unordered_set<std::string> local_seen;
   for (size_t i = 0; i <= dev_name_.size();) {
     size_t c = dev_name_.find(',', i);
     if (c == std::string::npos) c = dev_name_.size();
-    std::string d = dev_name_.substr(i, c - i);
-    if (!d.empty() &&
-        std::find(anchor_devs_.begin(), anchor_devs_.end(), d) ==
-            anchor_devs_.end())
-      anchor_devs_.push_back(d);
+    const std::string entry = dev_name_.substr(i, c - i);
     i = c + 1;
+    if (entry.empty()) continue;
+    std::string wire = entry;
+    std::string local = entry;
+    const size_t eq = entry.find('=');
+    if (eq != std::string::npos) {
+      has_rail_aliases_ = true;
+      wire = entry.substr(0, eq);
+      local = entry.substr(eq + 1);
+      if (wire.empty() || local.empty() || local.find('=') != std::string::npos) {
+        if (rail_alias_error_.empty())
+          rail_alias_error_ = "invalid rail alias '" + entry + "'";
+        continue;
+      }
+    }
+    if (has_rail_aliases_ &&
+        (!wire_seen.insert(wire).second || !local_seen.insert(local).second)) {
+      if (rail_alias_error_.empty())
+        rail_alias_error_ = "duplicate wire/local rail alias '" + entry + "'";
+      continue;
+    }
+    if (!has_rail_aliases_) {
+      wire_seen.insert(wire);
+      local_seen.insert(local);
+    }
+    if (std::find(anchor_devs_.begin(), anchor_devs_.end(), local) !=
+        anchor_devs_.end())
+      continue;
+    anchor_devs_.push_back(local);
+    wire_devs_.push_back(wire);
   }
   if (anchor_devs_.empty()) anchor_devs_.push_back("");
+  if (wire_devs_.empty()) wire_devs_.push_back("");
   dev_name_ = anchor_devs_.front();
   session_fd_enabled_ =
       config_dump::EnvBool("DFKV_RDMA_SESSION_FD", false);
@@ -292,17 +321,21 @@ bool RdmaServer::TrialRegistration(rdma::RcEndpoint& anchor,
 }
 
 Status RdmaServer::Start(int port) {
-  // An explicitly configured anchor whose name overruns the v2 bootstrap
-  // frame stays fully usable here — this server only EVER parses peer frames
-  // and default-anchor (empty-name) clients fall back to it — but it can
-  // never be selected BY NAME: an announceable client name must fit the frame
-  // (client-side startup rejects longer ones). Name it at startup with the
-  // real limit instead of leaving ops to decode per-connection rejections.
-  for (const auto& device : anchor_devs_) {
-    if (!device.empty() && !rdma::DeviceNameFitsFrame(device)) {
-      DFKV_LOG_WARN(rdma::OversizedDeviceNameError(device) +
-                    "; serving anyway, reachable as the default anchor only");
+  if (!rail_alias_error_.empty()) {
+    DFKV_LOG_ERROR("rdma: " + rail_alias_error_);
+    return Status::kIOError;
+  }
+  // A wire alias is announced by name and must fit the peer frame. A physical
+  // name without an alias keeps the legacy default-anchor-only warning.
+  const auto& announce_devs = has_rail_aliases_ ? wire_devs_ : anchor_devs_;
+  for (const auto& device : announce_devs) {
+    if (device.empty() || rdma::DeviceNameFitsFrame(device)) continue;
+    if (has_rail_aliases_) {
+      DFKV_LOG_ERROR(rdma::OversizedDeviceNameError(device));
+      return Status::kIOError;
     }
+    DFKV_LOG_WARN(rdma::OversizedDeviceNameError(device) +
+                  "; serving anyway, reachable as the default anchor only");
   }
   listen_fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
   if (listen_fd_ < 0) return Status::kIOError;
@@ -381,6 +414,18 @@ Status RdmaServer::Start(int port) {
   }
   anchor_devs_ = std::move(resolved_device_names);
   dev_name_ = anchor_devs_.front();
+  if (auto_device_) wire_devs_ = anchor_devs_;
+  if (wire_devs_.size() != anchor_devs_.size()) {
+    DFKV_LOG_ERROR("rdma: wire/local rail topology size mismatch");
+    ::close(listen_fd_);
+    listen_fd_ = -1;
+    return Status::kIOError;
+  }
+  for (size_t i = 0; i < anchor_devs_.size(); ++i) {
+    if (wire_devs_[i] != anchor_devs_[i])
+      DFKV_LOG_INFO("rdma: rail " + wire_devs_[i] + " bound to local device " +
+                    anchor_devs_[i]);
+  }
   config_dump::RecordResolved("DFKV_RDMA_DEV", resolved_devices);
 
   // Commit one small receive chunk at startup; additional chunks are allocated
@@ -687,6 +732,11 @@ size_t RdmaServer::DefaultRail() const {
     return i;
   }
   return 0;  // the handshake below fails closed if every rail is unavailable
+}
+
+size_t RdmaServer::RailIndexForDeviceName(const std::string& device) const {
+  const auto found = std::find(wire_devs_.begin(), wire_devs_.end(), device);
+  return static_cast<size_t>(std::distance(wire_devs_.begin(), found));
 }
 
 void RdmaServer::CheckRailPorts() {
@@ -1437,17 +1487,14 @@ void RdmaServer::Serve(
                        std::min<size_t>(declared, max_msg_));
   devbuf[rdma::kDevNameBytes - 1] = '\0';
   std::string dev =
-      devbuf[0] ? std::string(devbuf) : anchor_devs_[DefaultRail()];
-  const auto rail_it =
-      std::find(anchor_devs_.begin(), anchor_devs_.end(), dev);
-  if (rail_it == anchor_devs_.end()) {
+      devbuf[0] ? std::string(devbuf) : wire_devs_[DefaultRail()];
+  const size_t rail_index = RailIndexForDeviceName(dev);
+  if (rail_index == wire_devs_.size()) {
     DFKV_LOG_ERROR("rdma: client requested device outside the fixed topology: " +
                    dev + " peer=" + peer_addr);
     close_boot();
     return;
   }
-  const size_t rail_index =
-      static_cast<size_t>(std::distance(anchor_devs_.begin(), rail_it));
   // A rail whose port is not ACTIVE: close before replying, as for a busy
   // server. The client pauses and tries once more, then cools this rail of
   // the peer and goes to another, instead of failing each operation on a QP
@@ -1738,7 +1785,8 @@ void RdmaServer::Serve(
   const bool want_windows = mw_enabled_ && rail_index < rail_mw_.size() &&
                             rail_mw_[rail_index] != 0;
   if (want_windows) ep.set_window_slots(K);
-  if (!ep.Open(dev.empty() ? nullptr : dev.c_str(), conn_control, K,
+  const std::string& local_dev = anchor_devs_[rail_index];
+  if (!ep.Open(local_dev.empty() ? nullptr : local_dev.c_str(), conn_control, K,
                /*ib_port=*/1, /*direct_io_buffers=*/false, conn_max)) {
     close_boot();
     return;

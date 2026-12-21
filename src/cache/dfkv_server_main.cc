@@ -551,6 +551,7 @@ int main(int argc, char** argv) {
     (void)rsrv->PipelineDepth();
     (void)rsrv->UseUringPath();
     const std::vector<std::string> health_devices = rsrv->DeviceNames();
+    const std::vector<std::string> probe_devices = rsrv->LocalDeviceNames();
     const char* override_env = std::getenv("DFKV_RDMA_HEALTH_FILE");
     const std::string health_file = override_env ? override_env : "";
     dfkv::envparse::U64Spec recovery_spec;
@@ -563,8 +564,14 @@ int main(int argc, char** argv) {
         dfkv::envparse::EnvU64("DFKV_RDMA_HEALTH_RECOVERY_SAMPLES",
                                recovery_spec));
     rdma_health = std::make_unique<dfkv::rdma::RdmaHealthMonitor>(
-        [health_devices, health_file] {
-          return dfkv::rdma::ProbeIbDeviceHealth(health_devices, health_file);
+        [health_devices, probe_devices, health_file] {
+          auto devices =
+              dfkv::rdma::ProbeIbDeviceHealth(probe_devices, health_file);
+          // Probe the physical HCAs, but publish the peer-facing names used by
+          // the fixed client topology. Discovery guarantees aligned vectors.
+          for (size_t i = 0; i < devices.size() && i < health_devices.size(); ++i)
+            devices[i].name = health_devices[i];
+          return devices;
         },
         recovery_samples);
     const auto initial_health = rdma_health->Sample();
