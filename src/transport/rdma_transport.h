@@ -79,8 +79,9 @@ class RdmaTransport : public Transport {
   static void EnableTestHooks();
 
   // dev_name empty => env DFKV_RDMA_DEV. A comma-separated explicit value is a
-  // whitelist and opts into multi-rail. With neither, use the first ACTIVE local
-  // HCA and send no device name to the peer, preserving host-local selection.
+  // whitelist and opts into multi-rail; wire=local maps the peer/MDS identity
+  // to a different local HCA. With neither, use the first ACTIVE local HCA and
+  // send no device name to the peer, preserving host-local selection.
   explicit RdmaTransport(size_t max_msg = (64u << 20),
                          const std::string& dev_name = "");
   ~RdmaTransport() override;
@@ -606,7 +607,8 @@ class RdmaTransport : public Transport {
   void MarkClassOpened(Conn* c);
   mutable std::mutex connection_class_mu_;
   std::map<ConnectionClass, ConnectionClassStats> connection_class_stats_;
-  std::vector<std::string> devs_;  // stable discovered ACTIVE rail order
+  std::vector<std::string> devs_;  // local devices: discovery, QP/MR, port health
+  std::vector<std::string> wire_devs_;  // peer/MDS identities, same rail order
   std::vector<std::vector<uint8_t>> rail_tiers_;
   std::optional<size_t> preferred_rail_;
   bool peer_topology_required_ = false;

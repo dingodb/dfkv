@@ -362,6 +362,9 @@ class RdmaTransportTestPeer {
   static std::string Rail(const RdmaTransport& transport, size_t rail) {
     return transport.devs_[rail];
   }
+  static std::string WireRail(const RdmaTransport& transport, size_t rail) {
+    return transport.wire_devs_[rail];
+  }
   // TRN-29 hooks.
   static void FailRebuilds(RdmaTransport* transport, bool fail) {
     transport->rebuild_fails_for_test_ = fail;
@@ -1472,6 +1475,16 @@ TEST(RdmaServerStartup, WireAliasMustFitBootstrapFrame) {
   server.Stop();
 }
 
+TEST(RdmaClientStartup, WireAliasesRejectMalformedDuplicateAndOversizedEntries) {
+  const std::vector<std::string> invalid = {
+      "=ib8_a", "ib7_a=", "ib7_a=ib8_a=extra",
+      "ib7_a=ib8_a,ib7_a=ib8_b", "ib7_a=ib8_a,ib7_b=ib8_a",
+      "ib7_name_too_long_for_frame=ib8_a",
+  };
+  for (const auto& spec : invalid)
+    EXPECT_THROW(RdmaTransport(kMaxMsg, spec), std::runtime_error) << spec;
+}
+
 TEST(RdmaServerStartup, PartialAnchorMaterializationFailsAtomically) {
   ScopedEnv recv_segment("DFKV_RDMA_RECV_SEGMENT_SIZE", "1048576");
   RdmaServer server(
@@ -2500,6 +2513,33 @@ PeerTopology PublishedPeer(const std::string& address,
 }
 
 }  // namespace
+
+TEST(RdmaLoopback, ClientAndServerWireAliasesShareOneNamespace) {
+  if (!HaveRdma()) GTEST_SKIP() << "no RDMA device";
+  const auto discovered = rdma::RdmaTopology::Discover(
+      {}, rdma::RdmaDiscoveryPolicy::kActiveOnly);
+  if (discovered.devices.empty()) GTEST_SKIP() << "no ACTIVE RDMA device";
+  const std::string local = discovered.devices.front().name;
+  const std::string wire = "dfkv_wire_alias";
+  const std::string spec = wire + "=" + local;
+  std::unique_ptr<RdmaNode> node;
+  {
+    ScopedEnv server_alias("DFKV_RDMA_DEV", spec.c_str());
+    node = std::make_unique<RdmaNode>("client-wire-alias");
+  }
+  RdmaTransport transport(kMaxMsg, spec);
+  EXPECT_EQ(RdmaTransportTestPeer::Rail(transport, 0), local);
+  EXPECT_EQ(RdmaTransportTestPeer::WireRail(transport, 0), wire);
+  PeerTopology topology = PublishedPeer(node->addr, "client-wire-alias-peer");
+  topology.rails.push_back({wire, true});
+  transport.OnPeerTopology(topology);
+  KVClient client({{"n", node->addr}}, SelfHdr(), &transport);
+  const std::string value(4096, 'a');
+  ASSERT_TRUE(client.Put("client-wire-alias", value.data(), value.size()));
+  std::vector<char> out(value.size());
+  ASSERT_TRUE(client.Get("client-wire-alias", out.data(), out.size()));
+  EXPECT_EQ(std::string(out.data(), out.size()), value);
+}
 
 TEST(RdmaLoopback, FreshAcquireResultRetainsMetadataAndOwnership) {
   if (!HaveRdma()) GTEST_SKIP() << "no RDMA device";

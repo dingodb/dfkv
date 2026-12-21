@@ -13,6 +13,7 @@
 #include <functional>
 #include <limits>
 #include <stdexcept>
+#include <unordered_set>
 
 #include "utils/log.h"
 #include "utils/env_parse.h"
@@ -113,6 +114,40 @@ std::vector<std::string> ParseDeviceList(const std::string& list) {
     i = comma + 1;
   }
   return devices;
+}
+
+struct DeviceAlias {
+  std::string wire;
+  std::string local;
+};
+
+bool ParseDeviceAliases(const std::string& list,
+                        std::vector<DeviceAlias>* aliases,
+                        std::string* error) {
+  std::unordered_set<std::string> wire_seen;
+  std::unordered_set<std::string> local_seen;
+  const bool alias_mode = list.find('=') != std::string::npos;
+  for (const auto& entry : ParseDeviceList(list)) {
+    DeviceAlias alias{entry, entry};
+    const size_t eq = entry.find('=');
+    if (eq != std::string::npos) {
+      alias.wire = entry.substr(0, eq);
+      alias.local = entry.substr(eq + 1);
+      if (alias.wire.empty() || alias.local.empty() ||
+          alias.local.find('=') != std::string::npos) {
+        *error = "invalid DFKV_RDMA_DEV rail alias '" + entry + "'";
+        return false;
+      }
+    }
+    if (alias_mode &&
+        (!wire_seen.insert(alias.wire).second ||
+         !local_seen.insert(alias.local).second)) {
+      *error = "duplicate DFKV_RDMA_DEV wire/local rail alias '" + entry + "'";
+      return false;
+    }
+    aliases->push_back(std::move(alias));
+  }
+  return true;
 }
 
 std::string JoinDevices(const std::vector<std::string>& devices,
@@ -353,8 +388,15 @@ const char* WireOpLogName(uint8_t op) {
 // themselves require, instead of trusting discovery alone.
 bool RdmaTransport::Available() {
   const char* configured = std::getenv("DFKV_RDMA_DEV");
-  const auto filter =
-      ParseDeviceList(configured ? std::string(configured) : std::string());
+  std::vector<DeviceAlias> aliases;
+  std::string error;
+  if (!ParseDeviceAliases(configured ? configured : "", &aliases, &error)) {
+    DFKV_LOG_ERROR(error);
+    return false;
+  }
+  std::vector<std::string> filter;
+  filter.reserve(aliases.size());
+  for (const auto& alias : aliases) filter.push_back(alias.local);
   for (const rdma::RdmaDevInfo& device : rdma::RdmaTopology::Discover(filter)) {
     rdma::RcEndpoint probe;
     probe.set_remote_access(false);
@@ -412,16 +454,20 @@ RdmaTransport::RdmaTransport(size_t max_msg, const std::string& dev_name)
     const char* configured = std::getenv("DFKV_RDMA_DEV");
     if (configured) list = configured;
   }
-  const auto filter = ParseDeviceList(list);
-  // A configured rail name is announced to the peer inside the fixed-size v2
-  // bootstrap frame (EncodeDevFrame at Acquire). One that does not fit would
-  // silently lose the "DCP2" capability trailer: capability probes (short
-  // probe name) keep succeeding while every real connection is rejected as
-  // "missing v2 negotiation". Fail here, at startup, with the actual cause
-  // and limit. Auto-discovery needs no check: it announces an empty name.
-  for (const auto& device : filter) {
-    if (!rdma::DeviceNameFitsFrame(device)) {
-      const std::string error = rdma::OversizedDeviceNameError(device);
+  std::vector<DeviceAlias> aliases;
+  std::string alias_error;
+  if (!ParseDeviceAliases(list, &aliases, &alias_error)) {
+    DFKV_LOG_ERROR(alias_error);
+    throw std::runtime_error(alias_error);
+  }
+  std::vector<std::string> filter;
+  filter.reserve(aliases.size());
+  // The wire name is announced in the fixed-size v2 bootstrap frame; the
+  // local name is used only for discovery and verbs objects on this host.
+  for (const auto& alias : aliases) {
+    filter.push_back(alias.local);
+    if (!rdma::DeviceNameFitsFrame(alias.wire)) {
+      const std::string error = rdma::OversizedDeviceNameError(alias.wire);
       DFKV_LOG_ERROR(error);
       throw std::runtime_error(error);
     }
@@ -434,8 +480,16 @@ RdmaTransport::RdmaTransport(size_t max_msg, const std::string& dev_name)
                        : "no configured RDMA device is ACTIVE");
   }
   if (auto_device_ && discovered.size() > 1) discovered.resize(1);
+  std::unordered_map<std::string, std::string> wire_by_local;
+  for (const auto& alias : aliases)
+    wire_by_local.emplace(alias.local, alias.wire);
   devs_.reserve(discovered.size());
-  for (const auto& device : discovered) devs_.push_back(device.name);
+  wire_devs_.reserve(discovered.size());
+  for (const auto& device : discovered) {
+    devs_.push_back(device.name);
+    wire_devs_.push_back(auto_device_ ? device.name
+                                     : wire_by_local.at(device.name));
+  }
   enomem_until_us_ =
       std::make_unique<std::atomic<uint64_t>[]>(devs_.size());
   rail_devices_.resize(devs_.size());
@@ -451,13 +505,13 @@ RdmaTransport::RdmaTransport(size_t max_msg, const std::string& dev_name)
   rebuild_backoff_ms_.assign(devs_.size(), 0);
   if (const char* primary = std::getenv("DFKV_RDMA_PRIMARY_DEV");
       primary && *primary) {
-    const auto found = std::find(devs_.begin(), devs_.end(), primary);
-    if (found == devs_.end()) {
+    const auto found = std::find(wire_devs_.begin(), wire_devs_.end(), primary);
+    if (found == wire_devs_.end()) {
       throw std::runtime_error(
           "DFKV_RDMA_PRIMARY_DEV is not present in DFKV_RDMA_DEV");
     }
     preferred_rail_ =
-        static_cast<size_t>(std::distance(devs_.begin(), found));
+        static_cast<size_t>(std::distance(wire_devs_.begin(), found));
   }
   const char* tiers_env = std::getenv("DFKV_RDMA_RAIL_TIERS");
   const std::string tiers_spec = tiers_env ? tiers_env : "";
@@ -469,12 +523,12 @@ RdmaTransport::RdmaTransport(size_t max_msg, const std::string& dev_name)
     throw std::runtime_error(error);
   }
   std::string tiers_error;
-  if (!rdma::ParseRailTiers(tiers_spec, devs_, &rail_tiers_, &tiers_error)) {
+  if (!rdma::ParseRailTiers(tiers_spec, wire_devs_, &rail_tiers_, &tiers_error)) {
     DFKV_LOG_ERROR(tiers_error);
     throw std::runtime_error(tiers_error);
   }
   peer_topologies_ = std::make_unique<rdma::PeerTopologyStore>(
-      devs_, rail_tiers_, peer_topology_required_);
+      wire_devs_, rail_tiers_, peer_topology_required_);
   const int remote_base_cooldown_ms = rdma_settings::ReadBoundedInt(
       "DFKV_RDMA_REMOTE_RAIL_COOLDOWN_MS", 2000, 30000);
   const int remote_max_cooldown_ms = std::max(
@@ -494,7 +548,7 @@ RdmaTransport::RdmaTransport(size_t max_msg, const std::string& dev_name)
                               std::to_string(remote_max_cooldown_ms));
   config_dump::RecordResolved(
       "DFKV_RDMA_RAIL_TIERS",
-      peer_topology_required_ ? tiers_spec : JoinDevices(devs_, "|"));
+      peer_topology_required_ ? tiers_spec : JoinDevices(wire_devs_, "|"));
   topology_ =
       std::make_unique<rdma::RdmaTopology>(std::move(discovered));
   numa_aware_ = numa::Enabled();
@@ -509,10 +563,11 @@ RdmaTransport::RdmaTransport(size_t max_msg, const std::string& dev_name)
   }
   const char* d = std::getenv("DFKV_RDMA_DEPTH");  // pipeline depth (default 4; must be <= server's)
   if (d && *d) { long v = std::strtol(d, nullptr, 10); if (v >= 1 && v <= 256) depth_ = (size_t)v; }
-  config_dump::RecordResolved("DFKV_RDMA_DEV", JoinDevices(devs_));
+  config_dump::RecordResolved("DFKV_RDMA_DEV",
+                              auto_device_ ? JoinDevices(devs_) : list);
   config_dump::RecordResolved(
       "DFKV_RDMA_PRIMARY_DEV",
-      preferred_rail_ ? devs_[*preferred_rail_] : std::string(""));
+      preferred_rail_ ? wire_devs_[*preferred_rail_] : std::string(""));
   envparse::ReportUnlessPlain("DFKV_RDMA_DEPTH", 1, 256,
                               std::to_string(depth_));
   config_dump::RecordResolved("DFKV_RDMA_DEPTH", std::to_string(depth_));
@@ -1798,7 +1853,7 @@ void RdmaTransport::ConfirmRefusal(const std::string& node,
   }
   if (!refused && dialed.device_frame_closed)
     DFKV_LOG_INFO("rdma: peer " + HealthIdLabel(health_id) +
-                  " closed a bootstrap on dev=" + devs_[rail] +
+                  " closed a bootstrap on dev=" + wire_devs_[rail] +
                   " twice; not cooled (its last usable rail, or cooling)");
   std::lock_guard<std::mutex> lock(refusal_mu_);
   refusal_checks_.erase(key);
@@ -2432,7 +2487,7 @@ RdmaTransport::AcquireResult RdmaTransport::Acquire(
       (want_leased_put ? rdma::kDevFrameRequestLeasedPut : 0) |
       (want_session ? rdma::kDevFrameRequestSessionFd : 0) |
       (want_read_depth ? rdma::kDevFrameRequestReadDepth : 0) | fused_request;
-  rdma::EncodeDevFrame(auto_device_ ? std::string() : dev,
+  rdma::EncodeDevFrame(auto_device_ ? std::string() : wire_devs_[ridx],
                        bootstrap_declared, devbuf, rdma::kDevProtoV2);
   char mine[rdma::kQpInfoBytes], remote_qp_bytes[rdma::kQpInfoBytes];
   rdma::QpInfo my = conn->ep.Local();

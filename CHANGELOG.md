@@ -2,9 +2,10 @@
 
 ## Unreleased
 
-- RDMA server (feat): accept `wire=local` rail aliases so one fabric can use
-  stable peer/MDS names across hosts with different local HCA names; discovery,
-  health probes and QP/MR registration remain bound to the physical devices.
+- RDMA client & server (feat): accept `wire=local` rail aliases so one fabric
+  can use stable peer/MDS names across hosts with different local HCA names;
+  discovery, health probes and QP/MR registration remain bound to the physical
+  devices, while client peer matching and bootstrap use the wire identity.
 
 ## 2.55.0 — 2026-12-21
 
