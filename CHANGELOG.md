@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 2.56.0 — 2026-12-22
+
 - RDMA client & server (feat): accept `wire=local` rail aliases so one fabric
   can use stable peer/MDS names across hosts with different local HCA names;
   discovery, health probes and QP/MR registration remain bound to the physical
