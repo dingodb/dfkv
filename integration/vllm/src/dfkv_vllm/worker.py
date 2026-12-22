@@ -391,19 +391,47 @@ def _byte_order_layout_fields(
 
 
 def _dcp_group_rank(
-    global_rank: int, dcp_size: int, group_ranks: tuple[int, ...] | None
+    global_rank: int,
+    dcp_size: int,
+    group_ranks: tuple[int, ...] | None,
+    global_rank_base: int = 0,
 ) -> int:
-    """Resolve rank_in_group from real membership when main exposes it."""
-    if group_ranks is not None:
-        try:
-            return group_ranks.index(global_rank)
-        except ValueError as exc:
+    """Resolve rank_in_group for any worker in the same PP stage.
+
+    ``group_ranks`` (from ``get_dcp_group().ranks``) only lists the current
+    worker's own DCP group, not sibling DCP groups in the same PP stage.
+    """
+    if dcp_size <= 1:
+        if group_ranks is not None and len(group_ranks) != 1:
             raise RuntimeError(
-                f"global rank {global_rank} is absent from DCP group {group_ranks}"
-            ) from exc
+                f"DCP group {group_ranks} length does not match dcp_size={dcp_size}"
+            )
+        return 0
+    if group_ranks is not None:
+        if len(group_ranks) != dcp_size:
+            raise RuntimeError(
+                f"DCP group {group_ranks} length does not match dcp_size={dcp_size}"
+            )
+        if global_rank in group_ranks:
+            return group_ranks.index(global_rank)
+        stride = group_ranks[1] - group_ranks[0]
+        if stride <= 0 or any(
+            r != group_ranks[0] + idx * stride
+            or r < global_rank_base
+            or ((r - global_rank_base) // stride) % dcp_size != idx
+            for idx, r in enumerate(group_ranks)
+        ):
+            raise RuntimeError(
+                f"global rank {global_rank} is absent from irregular DCP group {group_ranks}"
+            )
+        if global_rank < global_rank_base:
+            raise RuntimeError(
+                f"global rank {global_rank} precedes DCP stage base {global_rank_base}"
+            )
+        return ((global_rank - global_rank_base) // stride) % dcp_size
     # Legacy vLLM and small test stand-ins without group metadata retain the
     # original PCP x TP transpose-order formula.
-    return global_rank % dcp_size
+    return (global_rank - global_rank_base) % dcp_size
 
 
 def _key_stripe_identity(
@@ -434,6 +462,7 @@ def _key_stripe_identity(
         dcp_global_rank_base + tp_rank * pcp_size + pcp_rank,
         dcp_size,
         dcp_group_ranks,
+        dcp_global_rank_base,
     )
     if dcp_rank != expected_dcp_rank:
         raise RuntimeError(
@@ -456,6 +485,7 @@ def _key_stripe_identity(
                 dcp_global_rank_base + candidate * pcp_size + pcp_rank,
                 dcp_size,
                 dcp_group_ranks,
+                dcp_global_rank_base,
             ) == dcp_rank
         )
     ]
@@ -496,6 +526,7 @@ def _key_namespaces(
                 dcp_global_rank_base + tp_rank * pcp_size + pcp_rank,
                 dcp_size,
                 dcp_group_ranks,
+                dcp_global_rank_base,
             )
             if not tp_sharded:
                 tp_rank = _key_stripe_identity(
@@ -2428,6 +2459,14 @@ class DfkvStoreWorker:
         self._dcp_group_ranks = (
             tuple(group_ranks) if group_ranks is not None else None
         )
+        if (
+            self._dcp_group_ranks is not None
+            and parallel_config.rank not in self._dcp_group_ranks
+        ):
+            raise RuntimeError(
+                f"global rank {parallel_config.rank} is absent from "
+                f"DCP group {self._dcp_group_ranks}"
+            )
         self._dcp_global_rank_base = (
             parallel_config.rank - self.tp_rank * self.pcp_size - self.pcp_rank
         )

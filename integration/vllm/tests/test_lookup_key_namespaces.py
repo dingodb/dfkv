@@ -83,3 +83,41 @@ def test_gqa_dcp_lookup_hits_what_the_workers_wrote():
     }
     _, worker = _gqa_dcp_lookup(store)
     assert DfkvStoreWorker.lookup(worker, 4 * BLOCK, hashes)[0] == 4 * BLOCK
+
+
+def test_mla_tp8_dcp1_namespaces_with_single_element_dcp_group_ranks():
+    for tp_rank in range(8):
+        assert _key_namespaces(
+            tp_size=8,
+            pcp_size=1,
+            dcp_size=1,
+            num_kv_heads=1,
+            use_mla=True,
+            tp_sharded=False,
+            dcp_group_ranks=(tp_rank,),
+        ) == ((-1, 0, 0),)
+
+
+def test_strided_dcp_group_ranks_namespaces_cover_all_sibling_groups():
+    # TP=4, DCP=2 with strided groups (0, 2) and (1, 3).
+    assert set(_key_namespaces(
+        tp_size=4,
+        pcp_size=1,
+        dcp_size=2,
+        num_kv_heads=4,
+        use_mla=False,
+        tp_sharded=False,
+        dcp_group_ranks=(0, 2),
+    )) == {(0, 0, 0), (1, 0, 0), (2, 0, 1), (3, 0, 1)}
+
+    assert set(_key_namespaces(
+        tp_size=8,
+        pcp_size=1,
+        dcp_size=2,
+        num_kv_heads=1,
+        use_mla=True,
+        tp_sharded=False,
+        dcp_group_ranks=(8, 12),
+        dcp_global_rank_base=8,
+    )) == {(0, 0, 0), (0, 0, 1)}
+

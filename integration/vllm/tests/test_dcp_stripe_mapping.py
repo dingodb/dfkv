@@ -176,3 +176,93 @@ def test_zero_head_mamba_keeps_tp_identity_without_head_division():
             identity.stripe_idx,
             identity.stripe_step,
         ) == (tp_rank, 0, 0, 1)
+
+
+def test_mla_tp8_dcp1_with_single_element_dcp_group_ranks():
+    # vLLM's get_dcp_group().ranks only contains the current worker's own
+    # single-element DCP group (r,) when dcp_size=1. MLA replicates across all
+    # TP ranks, so every worker must still derive the full 8-way stripe layout.
+    for tp_rank in range(8):
+        identity = _key_stripe_identity(
+            tp_rank=tp_rank,
+            tp_size=8,
+            pcp_rank=0,
+            pcp_size=1,
+            dcp_rank=0,
+            dcp_size=1,
+            num_kv_heads=1,
+            use_mla=True,
+            dcp_group_ranks=(tp_rank,),
+        )
+        assert (
+            identity.tp_rank,
+            identity.dcp_rank,
+            identity.stripe_idx,
+            identity.stripe_step,
+        ) == (-1, 0, tp_rank, 8)
+
+
+def test_mla_tp8_dcp2_with_contiguous_and_strided_dcp_group_ranks():
+    # Contiguous DCP groups (0, 1), (2, 3), (4, 5), (6, 7):
+    # dcp_rank=0 has replicas [0, 2, 4, 6]; dcp_rank=1 has [1, 3, 5, 7].
+    for tp_rank in range(8):
+        base_group = (tp_rank // 2) * 2
+        identity = _key_stripe_identity(
+            tp_rank=tp_rank,
+            tp_size=8,
+            pcp_rank=0,
+            pcp_size=1,
+            dcp_rank=tp_rank % 2,
+            dcp_size=2,
+            num_kv_heads=1,
+            use_mla=True,
+            dcp_group_ranks=(base_group, base_group + 1),
+        )
+        assert (
+            identity.tp_rank,
+            identity.dcp_rank,
+            identity.stripe_idx,
+            identity.stripe_step,
+        ) == (0, tp_rank % 2, tp_rank // 2, 4)
+
+    # Strided DCP groups (8, 12), (9, 13), (10, 14), (11, 15) on PP stage 1:
+    # dcp_rank=0 has replicas [0, 1, 2, 3]; dcp_rank=1 has [4, 5, 6, 7].
+    stage_base = 8
+    for tp_rank in range(8):
+        grp_head = stage_base + (tp_rank % 4)
+        identity = _key_stripe_identity(
+            tp_rank=tp_rank,
+            tp_size=8,
+            pcp_rank=0,
+            pcp_size=1,
+            dcp_rank=tp_rank // 4,
+            dcp_size=2,
+            num_kv_heads=1,
+            use_mla=True,
+            dcp_group_ranks=(grp_head, grp_head + 4),
+            dcp_global_rank_base=stage_base,
+        )
+        assert (
+            identity.tp_rank,
+            identity.dcp_rank,
+            identity.stripe_idx,
+            identity.stripe_step,
+        ) == (0, tp_rank // 4, tp_rank % 4, 4)
+
+
+def test_irregular_dcp_group_ranks_fail_closed():
+    import pytest
+
+    with pytest.raises(RuntimeError, match="irregular DCP group"):
+        _key_stripe_identity(
+            tp_rank=0,
+            tp_size=4,
+            pcp_rank=0,
+            pcp_size=1,
+            dcp_rank=0,
+            dcp_size=3,
+            num_kv_heads=1,
+            use_mla=True,
+            dcp_group_ranks=(0, 1, 3),
+        )
+
