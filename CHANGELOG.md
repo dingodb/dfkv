@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## 2.56.1 — 2026-12-22
+
+- vLLM connector (fix): resolve sibling DCP group ranks in `_dcp_group_rank`
+  without requiring every TP candidate to belong to the current worker's own
+  `get_dcp_group().ranks` slice; fixes startup and lookup `RuntimeError:
+  global rank X is absent from DCP group (r,)` crashes on MLA and
+  replicated-KV-head GQA models whenever `tp_size > 1` and `dcp_size < tp_size`
+  (including default `dcp_size=1`).
+
 ## 2.56.0 — 2026-12-22
 
 - RDMA client & server (feat): accept `wire=local` rail aliases so one fabric
