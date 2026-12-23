@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- RDMA client (fix): accept an exact `wire=local` entry from
+  `DFKV_RDMA_DEV` as `DFKV_RDMA_PRIMARY_DEV`; rail affinity no longer fails
+  startup with `rdma-configured-devices-not-active` when client and server
+  hosts use different HCA names.
+
 ## 2.56.2 — 2026-12-23
 
 - vLLM connector (fix): skip non-cacheable KV cache groups (such as

@@ -505,7 +505,15 @@ RdmaTransport::RdmaTransport(size_t max_msg, const std::string& dev_name)
   rebuild_backoff_ms_.assign(devs_.size(), 0);
   if (const char* primary = std::getenv("DFKV_RDMA_PRIMARY_DEV");
       primary && *primary) {
-    const auto found = std::find(wire_devs_.begin(), wire_devs_.end(), primary);
+    std::string primary_wire = primary;
+    for (const auto& alias : aliases) {
+      if (primary_wire == alias.wire + "=" + alias.local) {
+        primary_wire = alias.wire;
+        break;
+      }
+    }
+    const auto found =
+        std::find(wire_devs_.begin(), wire_devs_.end(), primary_wire);
     if (found == wire_devs_.end()) {
       throw std::runtime_error(
           "DFKV_RDMA_PRIMARY_DEV is not present in DFKV_RDMA_DEV");

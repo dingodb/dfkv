@@ -2527,6 +2527,7 @@ TEST(RdmaLoopback, ClientAndServerWireAliasesShareOneNamespace) {
     ScopedEnv server_alias("DFKV_RDMA_DEV", spec.c_str());
     node = std::make_unique<RdmaNode>("client-wire-alias");
   }
+  ScopedEnv primary("DFKV_RDMA_PRIMARY_DEV", spec.c_str());
   RdmaTransport transport(kMaxMsg, spec);
   EXPECT_EQ(RdmaTransportTestPeer::Rail(transport, 0), local);
   EXPECT_EQ(RdmaTransportTestPeer::WireRail(transport, 0), wire);
