@@ -789,7 +789,7 @@ WARN 里给出实际采用的字节数；`DFKV_RAM_RECLAIM_MS` 只保留低 32 �
 | `DFKV_RDMA_POOL_MAX` | 未设：常驻基线 `8`、data 突发上限 `64` | client：scalar/SG 共用 data pool；超过基线的空闲连接在最后一次应用使用 60 秒后退休，keepalive 不续期。显式正整数同时固定基线与上限；control 仍取基线，全部受进程资源预算约束 |
 | `DFKV_RDMA_RAIL_CREDITS` | 默认 `64`, 硬上限 4096 | client：每 rail outstanding request credits |
 | `DFKV_RDMA_RAIL_TIERS` | unset = homogeneous | client：异构带宽 tier `a|b;c`，只在最高健康 tier 内选轨，不因 credit/quarantine 溢出到低 tier |
-| `DFKV_RDMA_PRIMARY_DEV` | unset | client：必须属于 `DFKV_RDMA_DEV`；所有 operation 优先该 rail，仅在不可准入/失败时使用其余 configured rail |
+| `DFKV_RDMA_PRIMARY_DEV` | unset | client：必须属于 `DFKV_RDMA_DEV`；alias 列表可写对应 wire 名或完整 `wire=local` 项；所有 operation 优先该 rail，仅在不可准入/失败时使用其余 configured rail |
 | `DFKV_RDMA_RAIL_BACKPRESSURE_MS` | `200`（不超过 `DFKV_RDMA_OP_TIMEOUT_MS`） | client：一个逻辑操作等待 rail credit 的总预算，按操作计而不是按尝试计：其所有尝试（重试、换 rail、逐 rail 选择）共用这 200 ms，从该操作第一次准入算起；用完返回 `kResourceExhausted`。等待期间 NUMA 本地与非本地 rail 谁先空出就用谁，本地仍优先（此前默认每次准入各等 10 ms，只等本地 rail） |
 | `DFKV_RDMA_RAIL_COOLDOWN_MS` | `5000` | client-local rail quarantine 冷却期；冷却期间不准入。期满后由后台线程（keepalive/端口检查线程，默认开启）在该 rail 上对已连接过的节点（每次最多试 4 个）发一次 keepalive 作为 recovery probe（建连最长 `DFKV_RDMA_CONNECT_MS`，期间该线程的端口检查和 keepalive 顺延），应用操作只在健康 rail 都没有 credit 时才落到它上面；后台线程没有运行时（keepalive、端口检查都关且无 burst 池）仍由下一个真实 operation 作 probe |
 | `DFKV_RDMA_RAIL_ERROR_THRESHOLD` | `3` | client：连续 `kRailFailure` 达到该值才 quarantine；peer/endpoint、admission、timeout（无 local-error WC）、cancel 和 invalid input 不计入 |
