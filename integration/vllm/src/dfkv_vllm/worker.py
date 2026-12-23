@@ -859,7 +859,9 @@ class KVTransferThread(threading.Thread):
                     return
                 self._handle_request(request_data)
             except Exception as e:
-                logger.error("Error in %s: %s", self.name, e)
+                logger.exception(
+                    "Error in %s (%s): %s", self.name, type(e).__name__, e
+                )
             finally:
                 source.task_done()
 
@@ -1292,6 +1294,8 @@ class KVCacheStoreSendingThread(KVTransferThread):
                 logical_block_ids_per_group.append(
                     _logical_block_ids(mask, block_ids_per_group[g_idx])
                 )
+                if not db.cacheable:
+                    continue
                 # KV events chain each block to its predecessor in the request,
                 # not to whichever chunk this rank happened to store before it:
                 # every rank must emit an identical event for aggregation.
