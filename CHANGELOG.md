@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## 2.56.2 — 2026-12-23
+
+- vLLM connector (fix): skip non-cacheable KV cache groups (such as
+  `CircularBufferSpec` with `block_size < hash_block_size` on DeepSeek-V4.1)
+  before updating `_saved_upto` marks and calling `db.chunk_hash()` in
+  `KVCacheStoreSendingThread._handle_request`; fixes silent `AssertionError`
+  failures on chunked-prefill steps 2+ that dropped L3 writes. Also log
+  exception type and traceback in `KVTransferThread._serve`.
+
 ## 2.56.1 — 2026-12-22
 
 - vLLM connector (fix): resolve sibling DCP group ranks in `_dcp_group_rank`
