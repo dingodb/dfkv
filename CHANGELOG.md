@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 2.57.0 — 2026-12-24
+
+- vLLM connector (fix): use `hit_alignment` instead of `lcm_block_size` in
+  legacy `DfkvStoreCoordinator.store_mask()` when `enable_partial_hash_hits`
+  is enabled with EAGLE/MTP block drop, preventing a 1-block full-attention
+  hole (`MLA[N-1]`) that broke cross-pod `lookup_partial()` on hybrid
+  MLA + Mamba models.
 - RDMA client (fix): accept an exact `wire=local` entry from
   `DFKV_RDMA_DEV` as `DFKV_RDMA_PRIMARY_DEV`; rail affinity no longer fails
   startup with `rdma-configured-devices-not-active` when client and server
