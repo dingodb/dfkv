@@ -20,7 +20,7 @@ from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from _cache_api import cache_group, mamba_spec, mla_attention_spec
 
 from dfkv_vllm import scheduler as scheduler_module
-from dfkv_vllm.cache_api import group_block_size
+from dfkv_vllm.cache_api import group_block_size, manager_api
 from dfkv_vllm.coordinator import (
     DfkvStoreCoordinator,
     ExternalCachedBlockPool,
@@ -634,3 +634,282 @@ def test_eagle_partial_save_and_cross_pod_lookup_roundtrip(
     )
     hit, _ = DfkvStoreWorker.lookup(worker, lookup_len, hashes)
     assert hit == expected_boundary
+
+
+# -- eagle / MTP partial hash hits (legacy drop-on-save contract) ---------------
+
+EAGLE_HASH = 64
+EAGLE_LCM = 640
+EAGLE_TP = 2
+EAGLE_ATTN = 0
+EAGLE_STATE = 1
+
+
+def _eagle_groups():
+    mla = mla_attention_spec(
+        block_size=EAGLE_LCM, num_kv_heads=1, head_size=1, dtype=torch.uint8,
+    )
+    state = mamba_spec(
+        block_size=EAGLE_LCM, shapes=((16,),), dtypes=(torch.uint8,),
+        mamba_cache_mode="align",
+    )
+    return [
+        cache_group(["mla"], mla, is_eagle_group=True),
+        cache_group(["kda"], state),
+    ]
+
+
+def _eagle_coord(*, partial=True, use_eagle=True):
+    return DfkvStoreCoordinator(
+        _eagle_groups(),
+        EAGLE_LCM,
+        EAGLE_HASH,
+        use_eagle=use_eagle,
+        enable_partial_hash_hits=partial,
+    )
+
+
+def _eagle_hashes(num_tokens):
+    return [
+        BlockHash(hashlib.sha256(f"eagle-{i}".encode()).digest())
+        for i in range(num_tokens // EAGLE_HASH)
+    ]
+
+
+def _eagle_metadata(group, rank=0):
+    state = group == EAGLE_STATE
+    return KeyMetadata(
+        model_name="glm53-flash", dp_size=1, dp_rank=-1, tp_size=EAGLE_TP,
+        tp_rank=rank if state else -1, pcp_size=1, pcp_rank=0,
+        dcp_size=1, dcp_rank=0, pp_size=1, pp_rank=0,
+        group_id=group, pool_name="mamba" if state else "kv",
+    )
+
+
+def _eagle_databases(rank, fill):
+    pools, dbs = [], []
+    for g, group in enumerate(_eagle_groups()):
+        pool = ctypes.create_string_buffer(NUM_BLOCKS * BYTES)
+        for block in range(NUM_BLOCKS):
+            ctypes.memset(
+                ctypes.addressof(pool) + block * BYTES, fill(g, block), BYTES
+            )
+        db = ChunkedTokenDatabase(
+            _eagle_metadata(g, rank), group_block_size(group),
+            hash_block_size=EAGLE_HASH,
+        )
+        db.set_seg_layout([(ctypes.addressof(pool), BYTES, BYTES)])
+        pools.append(pool)
+        dbs.append(db)
+    return dbs, pools
+
+
+def _eagle_lookup(store, num_tokens, hashes):
+    groups = _eagle_groups()
+    worker = SimpleNamespace(
+        coord=_eagle_coord(partial=True, use_eagle=True),
+        token_dbs=[
+            SimpleNamespace(
+                metadata=_eagle_metadata(g), block_size=group_block_size(group)
+            )
+            for g, group in enumerate(groups)
+        ],
+        client=store, tp_size=EAGLE_TP, num_kv_head=1, _kv_cache_groups=groups,
+        _record_kv_connector_operation=lambda *a, **k: None,
+    )
+    lookup_len = (num_tokens - 1) // EAGLE_HASH * EAGLE_HASH
+    return DfkvStoreWorker.lookup(worker, lookup_len, hashes)[0]
+
+
+@needs_fine_grained
+@pytest.mark.skipif(manager_api(), reason="legacy EAGLE drop-on-save contract")
+def test_eagle_partial_store_mask_uses_hash_block_drop():
+    coord = _eagle_coord(partial=True, use_eagle=True)
+    aligned = 45 * EAGLE_LCM  # 28800
+
+    # Without a step/prompt horizon, conservatively keep the legacy block drop.
+    assert coord.store_mask(aligned)[EAGLE_ATTN] == [True] * 44
+
+    # Regime 1 (P % 640 < 64): stable boundary 28736 < 28800 -> drop block 44;
+    # _partial_tail_chunks persists block 44 under H(28736) instead.
+    assert coord.store_mask(aligned, step_end=aligned)[EAGLE_ATTN] == [True] * 44
+    assert coord.store_mask(aligned, step_end=aligned + 30)[EAGLE_ATTN] == [True] * 44
+
+    # Regime 2 (64 <= P % 640 < 128): stable boundary == 28800 -> keep block 44.
+    assert coord.store_mask(aligned, step_end=aligned + 64)[EAGLE_ATTN] == [True] * 45
+    assert coord.store_mask(aligned, step_end=aligned + 65)[EAGLE_ATTN] == [True] * 45
+    assert (
+        coord.store_mask(aligned, num_prompt_tokens=aligned + 65)[EAGLE_ATTN]
+        == [True] * 45
+    )
+
+    # Regime 3 (P % 640 >= 128): stable boundary > 28800 -> keep block 44.
+    assert coord.store_mask(aligned, step_end=aligned + 244)[EAGLE_ATTN] == [True] * 45
+
+    # Intermediate chunked-prefill step: step_end overrides num_prompt_tokens so
+    # an unfinalized chunk-end block stays held back until a later step.
+    chunk = 6 * EAGLE_LCM  # 3840
+    assert (
+        coord.store_mask(
+            chunk, num_prompt_tokens=aligned + 65, step_end=chunk
+        )[EAGLE_ATTN]
+        == [True] * 5
+    )
+
+    # Non-partial mode still drops the trailing LCM block.
+    disabled = _eagle_coord(partial=False, use_eagle=True)
+    assert disabled.store_mask(aligned, step_end=aligned + 65)[EAGLE_ATTN] == [True] * 44
+
+
+@needs_fine_grained
+@pytest.mark.skipif(manager_api(), reason="legacy EAGLE drop-on-save contract")
+@pytest.mark.parametrize(
+    ("prompt_tokens", "expected_hit", "expected_probes"),
+    [
+        (3 * EAGLE_LCM, 3 * EAGLE_LCM - EAGLE_HASH, 1),          # Regime 1a: 1920 -> 1856
+        (3 * EAGLE_LCM + 30, 3 * EAGLE_LCM - EAGLE_HASH, 2),     # Regime 1b: 1950 -> 1856
+        (3 * EAGLE_LCM + 65, 3 * EAGLE_LCM, 1),                  # Regime 2:  1985 -> 1920
+        (3 * EAGLE_LCM + 244, 3 * EAGLE_LCM + 128, 1),           # Regime 3:  2164 -> 2048
+    ],
+)
+def test_eagle_partial_save_lookup_load_round_trip(
+    monkeypatch, prompt_tokens, expected_hit, expected_probes
+):
+    monkeypatch.setattr("torch.cuda.is_available", lambda: False)
+    store = _Store()
+    hashes = _eagle_hashes(prompt_tokens)
+    aligned = prompt_tokens // EAGLE_LCM * EAGLE_LCM
+    state_blocks = {EAGLE_STATE: {expected_hit: 7}}
+    sources = []
+    for rank in range(EAGLE_TP):
+        # MLA is replicated across TP (same bytes on every rank); Mamba state
+        # is TP-sharded (distinct per rank).
+        dbs, pools = _eagle_databases(
+            rank, lambda g, blk, r=rank: (20 + blk) if g == EAGLE_ATTN else (80 + blk + r * 10)
+        )
+        sources.append(pools)
+        sender = KVCacheStoreSendingThread(
+            store, _eagle_coord(), dbs, EAGLE_LCM, rank, rank, EAGLE_TP,
+            "kv_producer", threading.Event(),
+            tp_sharded_groups=frozenset({EAGLE_STATE}),
+        )
+        job = ReqMeta(
+            req_id=f"eagle-{prompt_tokens}-{rank}",
+            token_len_chunk=aligned,
+            block_ids=(list(range(1, 6)), [0, 0, 0, 7]),
+            block_hashes=hashes,
+            can_save=True,
+            step_end=prompt_tokens,
+            num_prompt_tokens=prompt_tokens,
+            prefill_end_tokens=prompt_tokens,
+            state_blocks=state_blocks,
+        )
+        sender.add_stored_request(job)
+        sender._handle_request(job)
+
+    assert _eagle_lookup(store, prompt_tokens, hashes) == expected_hit
+    assert len(store.probes) == expected_probes
+    # Multi-turn continuation past the saved prompt must still land on expected_hit.
+    extended_tokens = prompt_tokens + 500
+    assert _eagle_lookup(store, extended_tokens, _eagle_hashes(extended_tokens)) == expected_hit
+
+    num_attn_blocks = (expected_hit + EAGLE_LCM - 1) // EAGLE_LCM
+    for rank in range(EAGLE_TP):
+        dbs, pools = _eagle_databases(rank, lambda g, blk: 0)
+        receiver = KVCacheStoreRecvingThread(
+            store, _eagle_coord(), dbs, EAGLE_LCM, tp_rank=rank,
+            ready_event=threading.Event(),
+        )
+        dest_attn = list(range(10, 10 + num_attn_blocks))
+        receiver.load_request_sync(ReqMeta(
+            req_id=f"load-{prompt_tokens}-{rank}",
+            token_len_chunk=expected_hit,
+            block_ids=(dest_attn, [9]),
+            block_hashes=hashes,
+            load_spec=LoadSpec(0, expected_hit, True, token_len=expected_hit),
+        ))
+        assert receiver.get_and_clear_block_ids_with_load_errors() == set()
+
+        def block(pool, block_id):
+            return ctypes.string_at(ctypes.addressof(pool) + block_id * BYTES, BYTES)
+
+        for i, block_id in enumerate(dest_attn):
+            assert block(pools[EAGLE_ATTN], block_id) == block(
+                sources[0][EAGLE_ATTN], i + 1
+            )
+        assert block(pools[EAGLE_STATE], 9) == block(sources[rank][EAGLE_STATE], 7)
+
+
+@needs_fine_grained
+@pytest.mark.skipif(manager_api(), reason="legacy EAGLE drop-on-save contract")
+@pytest.mark.parametrize(
+    ("prompt_tokens", "expected_hit"),
+    [
+        # Step 2 lands on 4*640=2560 and holds back block 3; step 3 adds 70
+        # tokens without crossing another LCM boundary and must flush block 3.
+        (4 * EAGLE_LCM + 70, 4 * EAGLE_LCM),
+        # Regime 3: step 3 flushes held-back block 3 plus partial block 4.
+        (4 * EAGLE_LCM + 244, 4 * EAGLE_LCM + 128),
+    ],
+)
+def test_eagle_partial_chunked_prefill_flushes_held_back_block(
+    prompt_tokens, expected_hit
+):
+    store = _Store()
+    hashes = _eagle_hashes(prompt_tokens)
+    senders = []
+    for rank in range(EAGLE_TP):
+        dbs, _ = _eagle_databases(
+            rank, lambda g, blk, r=rank: (30 + blk) if g == EAGLE_ATTN else (90 + blk + r * 10)
+        )
+        senders.append(KVCacheStoreSendingThread(
+            store, _eagle_coord(), dbs, EAGLE_LCM, rank, rank, EAGLE_TP,
+            "kv_producer", threading.Event(),
+            tp_sharded_groups=frozenset({EAGLE_STATE}),
+        ))
+
+    tracker = RequestTracker(
+        req_id=f"chunked-{prompt_tokens}",
+        token_len=0,
+        allocated_block_ids=(list(range(1, 7)), [0, 0, 0, 0, 8]),
+        prefill_end_tokens=prompt_tokens,
+    )
+    steps = [
+        (2 * EAGLE_LCM, {EAGLE_STATE: {2 * EAGLE_LCM: 6}}),
+        (4 * EAGLE_LCM, {EAGLE_STATE: {4 * EAGLE_LCM: 7}}),
+        (prompt_tokens, {EAGLE_STATE: {expected_hit: 8}}),
+    ]
+    for step_idx, (step_end, state_blocks) in enumerate(steps):
+        tracker.token_len = step_end
+        job = ReqMeta.from_request_tracker(
+            tracker,
+            EAGLE_LCM,
+            block_hashes=hashes,
+            num_prompt_tokens=prompt_tokens,
+            with_token_ids=False,
+        )
+        assert job is not None
+        job.state_blocks = state_blocks
+        for sender in senders:
+            rank_job = replace(job)
+            sender.add_stored_request(rank_job)
+            sender._handle_request(rank_job)
+        if step_idx == 0:
+            # Chunk 1 ends at 1280: block 1 [640, 1280) must stay held back.
+            block1_key = PoolKey(
+                _eagle_metadata(EAGLE_ATTN), hashes[2 * EAGLE_LCM // EAGLE_HASH - 1].hex()
+            ).to_bytes()
+            assert block1_key not in store.objects
+        elif step_idx == 1:
+            # Chunk 2 advances past 1280: block 1 is now persisted, block 3 held back.
+            block1_key = PoolKey(
+                _eagle_metadata(EAGLE_ATTN), hashes[2 * EAGLE_LCM // EAGLE_HASH - 1].hex()
+            ).to_bytes()
+            block3_key = PoolKey(
+                _eagle_metadata(EAGLE_ATTN), hashes[4 * EAGLE_LCM // EAGLE_HASH - 1].hex()
+            ).to_bytes()
+            assert block1_key in store.objects
+            assert block3_key not in store.objects
+
+    assert _eagle_lookup(store, prompt_tokens, hashes) == expected_hit
+    assert len(store.probes) == 1
