@@ -268,19 +268,34 @@ class DfkvStoreCoordinator:
         )
 
     def store_mask(
-        self, aligned_token_len: int, *, num_prompt_tokens: int | None = None
+        self,
+        aligned_token_len: int,
+        *,
+        num_prompt_tokens: int | None = None,
+        step_end: int | None = None,
     ) -> tuple[list[bool], ...]:
         """Persist stable blocks using the running engine's retention policy."""
         if self._manager_api:
             return self._modern_store_mask(
                 aligned_token_len, num_prompt_tokens=num_prompt_tokens
             )
-        # Use hit_alignment (hash_block_size when partial hash hits are enabled)
-        # so EAGLE drops one hash unit rather than an entire LCM attention
-        # block, keeping MLA[N-1] aligned with partial_tail_boundary and Mamba
-        # checkpoints.
+        drop_eagle = True
+        if self.use_eagle and self.enable_partial_hash_hits:
+            # Fine-grained partial hits drop one hash block (matching vLLM's
+            # Mamba checkpoint and ``partial_tail_boundary``), not a whole LCM
+            # scheduler block. Once computed tokens reach at least one hash
+            # block past ``aligned_token_len``, the trailing full block is past
+            # the volatile EAGLE tail; dropping it would leave an LCM-sized hole
+            # below the partial tail or on-grid state checkpoint.
+            computed_tokens = (
+                step_end if step_end is not None else num_prompt_tokens
+            )
+            if computed_tokens is not None:
+                hbs = self.hash_block_size
+                stable_tokens = computed_tokens // hbs * hbs - hbs
+                drop_eagle = aligned_token_len > stable_tokens
         return self._cache_mask(
-            aligned_token_len, drop_eagle=True, alignment=self.hit_alignment
+            aligned_token_len, drop_eagle=drop_eagle, alignment=self.lcm_block_size
         )
 
     def _modern_store_mask(

@@ -1261,13 +1261,25 @@ class KVCacheStoreSendingThread(KVTransferThread):
 
             # Within each lcm region only per-spec relevant chunks are loaded
             # (e.g., SWA or linear attn), so mask out irrelevant chunks
-            store_masks = (
-                self.coord.store_mask(token_len)
-                if req_meta.prefill_end_tokens is None
-                else self.coord.store_mask(
-                    token_len,
-                    num_prompt_tokens=req_meta.prefill_end_tokens,
+            store_mask_kwargs: dict[str, int] = {}
+            if req_meta.prefill_end_tokens is not None:
+                store_mask_kwargs["num_prompt_tokens"] = req_meta.prefill_end_tokens
+            if (
+                not getattr(self.coord, "_manager_api", False)
+                and getattr(self.coord, "enable_partial_hash_hits", False)
+                and getattr(self.coord, "use_eagle", False)
+            ):
+                computed = (
+                    req_meta.step_end
+                    if req_meta.step_end is not None
+                    else req_meta.num_prompt_tokens
                 )
+                if computed is not None:
+                    store_mask_kwargs["step_end"] = computed
+            store_masks = (
+                self.coord.store_mask(token_len, **store_mask_kwargs)
+                if store_mask_kwargs
+                else self.coord.store_mask(token_len)
             )
             starts: list[int] = []
             ends: list[int] = []
