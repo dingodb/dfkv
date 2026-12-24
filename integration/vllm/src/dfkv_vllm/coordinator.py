@@ -275,8 +275,12 @@ class DfkvStoreCoordinator:
             return self._modern_store_mask(
                 aligned_token_len, num_prompt_tokens=num_prompt_tokens
             )
+        # Use hit_alignment (hash_block_size when partial hash hits are enabled)
+        # so EAGLE drops one hash unit rather than an entire LCM attention
+        # block, keeping MLA[N-1] aligned with partial_tail_boundary and Mamba
+        # checkpoints.
         return self._cache_mask(
-            aligned_token_len, drop_eagle=True, alignment=self.lcm_block_size
+            aligned_token_len, drop_eagle=True, alignment=self.hit_alignment
         )
 
     def _modern_store_mask(

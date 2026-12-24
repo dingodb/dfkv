@@ -502,3 +502,135 @@ def test_misaligned_warning_is_silent_with_partial_hash_hits(monkeypatch):
     logger.warning.assert_not_called()
     _scheduler(partial=False)._attach_state_blocks(meta, _offloads({"r": [(0, 5, B)]}))
     logger.warning.assert_called_once()
+
+
+# -- hybrid partial hash hits with EAGLE / MTP block drop ----------------------
+
+
+def _eagle_hybrid_groups(lcm=640, hbs=64):
+    """GLM-5.3-Flash-style geometry: MLA(640) + 3x Mamba(640), hash unit 64."""
+    mla = mla_attention_spec(
+        block_size=lcm, num_kv_heads=1, head_size=1, dtype=torch.uint8,
+    )
+    state = mamba_spec(
+        block_size=lcm, shapes=((16,),), dtypes=(torch.uint8,),
+        mamba_cache_mode="align",
+    )
+    return [cache_group(["mla"], mla)] + [
+        cache_group([f"mamba{g}"], state) for g in range(1, 4)
+    ]
+
+
+@needs_fine_grained
+@pytest.mark.parametrize("prompt_tokens,expected_blocks", [
+    (4 * 640 + 192 + 52, 4),   # boundary=2688 (inside block 4, % 640 != 0)
+    (4 * 640 + 65, 4),         # boundary=2560 (on block 4 grid, % 640 == 0)
+])
+def test_eagle_partial_store_mask_retains_final_full_attention_block(
+    prompt_tokens, expected_blocks
+):
+    from dfkv_vllm.cache_api import manager_api
+
+    lcm, hbs = 640, 64
+    groups = _eagle_hybrid_groups(lcm=lcm, hbs=hbs)
+    coord = DfkvStoreCoordinator(
+        groups, lcm, hbs,
+        use_eagle=True,
+        enable_partial_hash_hits=True,
+        num_hash_lookahead_tokens=hbs if manager_api() else 0,
+    )
+    aligned = expected_blocks * lcm
+    masks = coord.store_mask(aligned, num_prompt_tokens=prompt_tokens)
+    # MLA[N-1] must be preserved so lookup_partial does not hit a hole at N-1.
+    assert masks[0] == [True] * expected_blocks
+    if not manager_api():
+        # Without partial hash hits, legacy EAGLE still drops one full LCM block.
+        disabled = DfkvStoreCoordinator(
+            groups, lcm, hbs, use_eagle=True, enable_partial_hash_hits=False,
+        )
+        assert disabled.store_mask(aligned) == (
+            [True] * (expected_blocks - 1),
+            *([False] * (expected_blocks - 1) + [True] for _ in range(3)),
+        )
+
+
+@needs_fine_grained
+@pytest.mark.parametrize("prompt_tokens,expected_boundary", [
+    (4 * 640 + 192 + 52, 2688),  # boundary % 640 != 0: partial MLA + Mamba in block 4
+    (4 * 640 + 65, 2560),        # boundary % 640 == 0: full MLA[0..3] + Mamba at 2560
+])
+def test_eagle_partial_save_and_cross_pod_lookup_roundtrip(
+    prompt_tokens, expected_boundary
+):
+    from dfkv_vllm.cache_api import manager_api
+
+    lcm, hbs = 640, 64
+    groups = _eagle_hybrid_groups(lcm=lcm, hbs=hbs)
+    state_groups = frozenset((1, 2, 3))
+    coord = DfkvStoreCoordinator(
+        groups, lcm, hbs,
+        use_eagle=True,
+        enable_partial_hash_hits=True,
+        num_hash_lookahead_tokens=hbs if manager_api() else 0,
+    )
+    hashes = [
+        BlockHash(hashlib.sha256(f"glm53-{i}".encode()).digest())
+        for i in range(prompt_tokens // hbs)
+    ]
+
+    def _meta(g):
+        state = g in state_groups
+        return KeyMetadata(
+            model_name="glm53-flash", dp_size=1, dp_rank=-1, tp_size=1,
+            tp_rank=0 if state else -1, pcp_size=1, pcp_rank=0,
+            dcp_size=1, dcp_rank=0, pp_size=1, pp_rank=0,
+            group_id=g, pool_name="mamba" if state else "kv",
+        )
+
+    store = _Store()
+    pools, dbs = [], []
+    for g, group in enumerate(groups):
+        pool = ctypes.create_string_buffer(8 * BYTES)
+        for block in range(8):
+            ctypes.memset(ctypes.addressof(pool) + block * BYTES, g + block + 1, BYTES)
+        db = ChunkedTokenDatabase(
+            _meta(g), group_block_size(group), hash_block_size=hbs,
+        )
+        db.set_seg_layout([(ctypes.addressof(pool), BYTES, BYTES)])
+        pools.append(pool)
+        dbs.append(db)
+
+    sender = KVCacheStoreSendingThread(
+        store, coord, dbs, lcm, 0, 0, 1, "kv_producer", threading.Event(),
+        tp_sharded_groups=state_groups,
+    )
+    aligned = prompt_tokens // lcm * lcm
+    job = ReqMeta(
+        req_id="glm53-save",
+        token_len_chunk=aligned,
+        block_ids=(list(range(1, 6)), [1, 2, 3, 4, 5], [1, 2, 3, 4, 5], [1, 2, 3, 4, 5]),
+        block_hashes=hashes,
+        can_save=True,
+        num_prompt_tokens=prompt_tokens,
+        prefill_end_tokens=prompt_tokens,
+        state_blocks={g: {expected_boundary: 5} for g in state_groups},
+    )
+    sender.add_stored_request(job)
+    sender._handle_request(job)
+
+    worker = SimpleNamespace(
+        coord=coord,
+        token_dbs=[
+            SimpleNamespace(metadata=_meta(g), block_size=group_block_size(group))
+            for g, group in enumerate(groups)
+        ],
+        client=store, tp_size=1, num_kv_head=1, _kv_cache_groups=groups,
+        _record_kv_connector_operation=lambda *a, **k: None,
+    )
+    lookup_len = (
+        expected_boundary
+        if manager_api()
+        else (prompt_tokens - 1) // hbs * hbs
+    )
+    hit, _ = DfkvStoreWorker.lookup(worker, lookup_len, hashes)
+    assert hit == expected_boundary
