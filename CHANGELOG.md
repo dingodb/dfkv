@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+## 2.57.1 — 2026-12-24
+
+- vLLM connector (fix): gate legacy `DfkvStoreCoordinator.store_mask()` EAGLE
+  block drop on the step's computed token horizon (`step_end`, falling back to
+  `num_prompt_tokens`) when `enable_partial_hash_hits=True`. Fixes the
+  `v2.57.0` regression where prompts with `P % lcm_block_size < hash_block_size`
+  (and multi-turn continuations from them) or intermediate chunked-prefill steps
+  persisted an unprotected full block `N-1` under `H(N*lcm)` and collapsed
+  `lookup_partial()` to 0 hits.
+
 ## 2.57.0 — 2026-12-24
 
 - vLLM connector (fix): use `hit_alignment` instead of `lcm_block_size` in
