@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+## 2.57.2 — 2026-12-25
+
+- vLLM connector (fix): add a two-stage fallback in `lookup_partial()` over
+  interior hash boundaries of full attention blocks below `leading` when
+  recurrent-state groups miss at or above `leading`, preventing a longer
+  continuation's full attention blocks from hiding an earlier turn's interior
+  Mamba checkpoint (bounded to the immediately preceding LCM block when no
+  partial-attention index exists). Also probe cross-group partial attention
+  tails across heterogeneous attention block sizes, and cap legacy EAGLE
+  scheduler lookup lengths by the engine's EAGLE drop unit via a shared
+  `use_eagle_block_drop()` helper.
+
 ## 2.57.1 — 2026-12-24
 
 - vLLM connector (fix): gate legacy `DfkvStoreCoordinator.store_mask()` EAGLE
