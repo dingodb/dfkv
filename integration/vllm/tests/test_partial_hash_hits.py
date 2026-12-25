@@ -340,6 +340,66 @@ def test_lookup_finds_earlier_interior_checkpoint_across_multiple_full_blocks():
 
 
 @needs_fine_grained
+def test_lookup_fallback_bounds_state_probes_without_partial_attention_index():
+    """When every attention group has block_size == hash_block_size (no cheap
+    partial-attention index for earlier full blocks), fallback must probe only
+    the immediately preceding LCM block rather than fanning out state keys
+    across every interior boundary of all earlier full blocks."""
+    hbs, lcm, tp = 64, 640, 2
+    mla = mla_attention_spec(
+        block_size=hbs, num_kv_heads=1, head_size=1, dtype=torch.uint8,
+    )
+    state = mamba_spec(
+        block_size=lcm, shapes=((16,),), dtypes=(torch.uint8,),
+        mamba_cache_mode="align",
+    )
+    groups = [cache_group(["mla"], mla), cache_group(["mamba"], state)]
+    coord = DfkvStoreCoordinator(
+        groups, lcm, hbs, enable_partial_hash_hits=True,
+    )
+    num_lcm = 10
+    hashes = [
+        BlockHash(hashlib.sha256(f"small-attn-{i}".encode()).digest())
+        for i in range(num_lcm * (lcm // hbs))
+    ]
+    meta = [
+        KeyMetadata(
+            model_name="small-attn-hybrid", dp_size=1, dp_rank=-1, tp_size=tp,
+            tp_rank=-1 if g == 0 else 0, pcp_size=1, pcp_rank=0,
+            dcp_size=1, dcp_rank=0, pp_size=1, pp_rank=0,
+            group_id=g, pool_name="kv" if g == 0 else "mamba",
+        )
+        for g in range(2)
+    ]
+    store = _Store()
+    # All 100 full attention blocks exist (whole = 6400), plus one state
+    # checkpoint in the immediately preceding LCM block (block 9: 6336).
+    for h in hashes:
+        store.objects[PoolKey(meta[0], h.hex()).to_bytes()] = b"x"
+    target = num_lcm * lcm - hbs
+    for r in range(tp):
+        state_meta = replace(meta[1], tp_rank=r)
+        store.objects[
+            PoolKey(state_meta, hashes[target // hbs - 1].hex()).to_bytes()
+        ] = b"x"
+
+    worker = SimpleNamespace(
+        coord=coord,
+        token_dbs=[
+            SimpleNamespace(metadata=meta[g], block_size=group_block_size(groups[g]))
+            for g in range(2)
+        ],
+        client=store, tp_size=tp, num_kv_head=1, _kv_cache_groups=groups,
+        _record_kv_connector_operation=lambda *a, **k: None,
+    )
+    assert DfkvStoreWorker.lookup(worker, num_lcm * lcm, hashes)[0] == target
+    # Probe 1: 100 full attn blocks + 10 on-grid state boundaries.
+    # Probe 2 (fallback): only the 9 interior boundaries of block 9 (not 90).
+    assert len(store.probes) == 2
+    assert len(store.probes[1]) == (lcm // hbs - 1) * tp
+
+
+@needs_fine_grained
 def test_lookup_rejects_a_state_paired_with_another_boundarys_tail():
     """Core may pair the state at 39680 with the tail at 39936; LOAD would
     read the tail under H(39680), so the hit must not end there."""
