@@ -17,7 +17,12 @@ import pytest
 import torch
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
-from _cache_api import cache_group, mamba_spec, mla_attention_spec
+from _cache_api import (
+    cache_group,
+    full_attention_spec,
+    mamba_spec,
+    mla_attention_spec,
+)
 
 from dfkv_vllm import scheduler as scheduler_module
 from dfkv_vllm.cache_api import group_block_size, manager_api
@@ -1161,3 +1166,317 @@ def test_eagle_partial_turn2_full_block_does_not_mask_turn1_replay(
         assert block(pools[EAGLE_STATE], 9) == block(
             turn1_sources[rank][EAGLE_STATE], 7
         )
+
+
+def _save_eagle_turn(store, prompt_tokens, hashes, state_block_id, fill_offset):
+    """Persist one legacy EAGLE turn across all TP ranks."""
+    boundary = prompt_tokens // EAGLE_HASH * EAGLE_HASH - EAGLE_HASH
+    aligned = prompt_tokens // EAGLE_LCM * EAGLE_LCM
+    n_attn_blocks = (prompt_tokens + EAGLE_LCM - 1) // EAGLE_LCM
+    sources = []
+    for rank in range(EAGLE_TP):
+        dbs, pools = _eagle_databases(
+            rank,
+            lambda g, blk, r=rank: (
+                (fill_offset + blk) % 250 + 1
+                if g == EAGLE_ATTN
+                else (80 + fill_offset + blk + r * 10) % 250 + 1
+            ),
+        )
+        sources.append(pools)
+        sender = KVCacheStoreSendingThread(
+            store, _eagle_coord(), dbs, EAGLE_LCM, rank, rank, EAGLE_TP,
+            "kv_producer", threading.Event(),
+            tp_sharded_groups=frozenset({EAGLE_STATE}),
+        )
+        job = ReqMeta(
+            req_id=f"turn-{prompt_tokens}-{fill_offset}-{rank}",
+            token_len_chunk=aligned,
+            block_ids=(
+                list(range(1, n_attn_blocks + 1)),
+                [0] * n_attn_blocks + [state_block_id],
+            ),
+            block_hashes=hashes,
+            can_save=True,
+            step_end=prompt_tokens,
+            num_prompt_tokens=prompt_tokens,
+            prefill_end_tokens=prompt_tokens,
+            state_blocks={EAGLE_STATE: {boundary: state_block_id}},
+        )
+        sender.add_stored_request(job)
+        sender._handle_request(job)
+    return boundary, sources
+
+
+@needs_fine_grained
+@pytest.mark.skipif(manager_api(), reason="legacy EAGLE drop-on-save contract")
+def test_legacy_eagle_scheduler_caps_lookup_by_drop_unit(monkeypatch):
+    """Legacy EAGLE engines drop the trailing unit on SAVE rather than inside
+    coordinator.find_longest_cache_hit, so scheduler lookups must cap at the
+    same EAGLE drop boundary to prevent a shorter prompt from reusing a longer
+    prompt's block within one drop unit of the prompt end."""
+    monkeypatch.setattr("torch.cuda.is_available", lambda: False)
+    client = MagicMock()
+    monkeypatch.setattr(scheduler_module, "LookupKeyClient", lambda *_: client)
+    monkeypatch.setattr(
+        scheduler_module, "ensure_deterministic_block_hashing", lambda *_: None
+    )
+
+    def _build_scheduler(*, partial: bool, drop: bool, lookahead: int = 0):
+        groups = _eagle_groups()
+        kv_cfg = SimpleNamespace(
+            kv_cache_groups=groups,
+            transfer_groups=groups,
+            cache_hit_alignment_tokens=EAGLE_HASH if partial else EAGLE_LCM,
+        )
+        vllm_cfg = SimpleNamespace(
+            cache_config=SimpleNamespace(block_size=EAGLE_LCM),
+            parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+            kv_transfer_config=SimpleNamespace(
+                kv_role="kv_both", kv_connector_extra_config={"load_async": True}
+            ),
+            speculative_config=SimpleNamespace(use_eagle_block_drop=lambda: drop),
+            num_hash_lookahead_tokens=lookahead,
+        )
+        monkeypatch.setattr(
+            scheduler_module,
+            "resolve_kv_cache_block_sizes",
+            lambda *_: (EAGLE_LCM, EAGLE_HASH),
+        )
+        return DfkvStoreScheduler(vllm_cfg, kv_cfg)
+
+    # Partial legacy EAGLE (align=64, drop_unit=64): matches core's
+    # floor(num_tokens / 64) * 64 - 64 cap across all regimes.
+    sched = _build_scheduler(partial=True, drop=True)
+    client.lookup.return_value = (0, 0)
+    for num_tokens, expected_lookup in [
+        (128, 64),
+        (1950, 1856),   # B2a: replay lands inside block 2 (no extra fallback RTT)
+        (6404, 6336),   # Shorter than 6400 + 64 must not probe 6400
+        (6463, 6336),
+        (6464, 6400),
+        (6474, 6400),
+    ]:
+        client.lookup.reset_mock()
+        sched.get_num_new_matched_tokens(_request(num_tokens), 0)
+        assert client.lookup.call_args.args[1] == expected_lookup
+
+    # Prompts below 2 * drop_unit cannot have a safe hit: skip lookup RPC.
+    for short_tokens in (63, 64, 65, 127):
+        client.lookup.reset_mock()
+        assert sched.get_num_new_matched_tokens(_request(short_tokens), 0) == (0, False)
+        client.lookup.assert_not_called()
+
+    # Non-partial legacy EAGLE (align=640, drop_unit=640).
+    sched_coarse = _build_scheduler(partial=False, drop=True)
+    for num_tokens, expected_lookup in [
+        (1281, 640),    # Must not admit 1280 with only 1 token left
+        (1919, 640),
+        (1920, 1280),
+    ]:
+        client.lookup.reset_mock()
+        sched_coarse.get_num_new_matched_tokens(_request(num_tokens), 0)
+        assert client.lookup.call_args.args[1] == expected_lookup
+    client.lookup.reset_mock()
+    assert sched_coarse.get_num_new_matched_tokens(_request(641), 0) == (0, False)
+    client.lookup.assert_not_called()
+
+    # Disabled EAGLE drop or lookahead hashes keep the standard (N - 1) bound.
+    for kwargs in (
+        dict(partial=True, drop=False),
+        dict(partial=True, drop=True, lookahead=1),
+    ):
+        sched_off = _build_scheduler(**kwargs)
+        client.lookup.reset_mock()
+        sched_off.get_num_new_matched_tokens(_request(6404), 0)
+        assert client.lookup.call_args.args[1] == 6400
+
+    # End-to-end: T1(6474) persists 6400; shorter T3(6404/6463) must not hit
+    # 6400 via scheduler lookup, while T3(6474) hits 6400.
+    store = _Store()
+    hashes = _eagle_hashes(6474)
+    boundary, _ = _save_eagle_turn(
+        store, 6474, hashes, state_block_id=12, fill_offset=10
+    )
+    assert boundary == 6400
+
+    groups = _eagle_groups()
+    worker = SimpleNamespace(
+        coord=_eagle_coord(partial=True, use_eagle=True),
+        token_dbs=[
+            SimpleNamespace(
+                metadata=_eagle_metadata(g), block_size=group_block_size(group)
+            )
+            for g, group in enumerate(groups)
+        ],
+        client=store, tp_size=EAGLE_TP, num_kv_head=1, _kv_cache_groups=groups,
+        _record_kv_connector_operation=lambda *a, **k: None,
+    )
+    client.lookup.side_effect = (
+        lambda _rid, tlen, bh, **_: DfkvStoreWorker.lookup(worker, tlen, bh)
+    )
+    assert sched.get_num_new_matched_tokens(
+        SimpleNamespace(
+            request_id="short-6404", num_tokens=6404, num_prompt_tokens=6404,
+            block_hashes=hashes[: 6404 // EAGLE_HASH], kv_transfer_params=None,
+        ),
+        0,
+    ) == (0, False)
+    assert sched.get_num_new_matched_tokens(
+        SimpleNamespace(
+            request_id="short-6463", num_tokens=6463, num_prompt_tokens=6463,
+            block_hashes=hashes[: 6463 // EAGLE_HASH], kv_transfer_params=None,
+        ),
+        0,
+    ) == (0, False)
+    assert sched.get_num_new_matched_tokens(
+        SimpleNamespace(
+            request_id="replay-6474", num_tokens=6474, num_prompt_tokens=6474,
+            block_hashes=hashes, kv_transfer_params=None,
+        ),
+        0,
+    ) == (6400, True)
+
+
+@needs_fine_grained
+@pytest.mark.skipif(manager_api(), reason="legacy EAGLE drop-on-save contract")
+def test_eagle_partial_multiturn_branch_and_partial_eviction_fallback(monkeypatch):
+    """Covers live-audited multi-turn partial lookup cases:
+    - B2b: ordinary non-[1..63] Turn 1 (3500, b1=3392) overwritten by Turn 2
+      (4100, b2=4032), then branched at lookup_len=3840 (leading == assumed == 6).
+    - Case C: 3-turn T1(3500)->T2(4100)->T3(5000) branched at 4500 with a
+      10,000-token request (leading=7 < assumed=15), hitting T2's 4032.
+    - Partial eviction: evicting T2's Mamba state while leaving its MLA tail
+      falls back via Stage B to T1's earlier interior checkpoint 3392.
+    - Short <640 prompt (320, b1=256) overwritten by Turn 2 (1000) still hits
+      256 when queried across block 0 (whole=640, prev_block_start=0)."""
+    monkeypatch.setattr("torch.cuda.is_available", lambda: False)
+    store = _Store()
+    hashes_5000 = _eagle_hashes(5000)
+    b1, _ = _save_eagle_turn(store, 3500, hashes_5000[: 3500 // EAGLE_HASH], 7, 10)
+    b2, _ = _save_eagle_turn(store, 4100, hashes_5000[: 4100 // EAGLE_HASH], 8, 20)
+    b3, _ = _save_eagle_turn(store, 5000, hashes_5000, 9, 30)
+    assert (b1, b2, b3) == (3392, 4032, 4928)
+
+    # B2b: lookup_len=3840 (exact multiple of 640, leading == assumed == 6).
+    store.probes.clear()
+    assert _eagle_lookup(store, 3904, hashes_5000[: 3904 // EAGLE_HASH]) == b1
+    assert len(store.probes) == 2
+
+    # Case C: 10,000-token request diverging at 4500 (leading=7 < assumed=15).
+    shared_4500 = hashes_5000[: 4500 // EAGLE_HASH]
+    hashes_branch = list(shared_4500) + [
+        BlockHash(hashlib.sha256(f"case-c-branch-{i}".encode()).digest())
+        for i in range(10000 // EAGLE_HASH - len(shared_4500))
+    ]
+    store.probes.clear()
+    assert _eagle_lookup(store, 10000, hashes_branch) == b2
+    assert len(store.probes) == 3
+
+    # Evict T2's Mamba state (keep its MLA partial tail): Stage B must still
+    # find T1's earlier interior checkpoint b1=3392.
+    b2_hash = hashes_5000[b2 // EAGLE_HASH - 1]
+    for rank in range(EAGLE_TP):
+        store.objects.pop(
+            PoolKey(_eagle_metadata(EAGLE_STATE, rank), b2_hash.hex()).to_bytes()
+        )
+    store.probes.clear()
+    assert _eagle_lookup(store, 10000, hashes_branch) == b1
+    assert len(store.probes) == 4
+
+    # Short prompt < 640 (T1=320, b1=256) overwritten by T2=1000 (full block 0).
+    short_store = _Store()
+    hashes_1000 = _eagle_hashes(1000)
+    short_b1, _ = _save_eagle_turn(
+        short_store, 320, hashes_1000[: 320 // EAGLE_HASH], 4, 40
+    )
+    short_b2, _ = _save_eagle_turn(short_store, 1000, hashes_1000, 5, 50)
+    assert (short_b1, short_b2) == (256, 896)
+    hashes_short_branch = list(hashes_1000[: 640 // EAGLE_HASH]) + [
+        BlockHash(hashlib.sha256(f"short-br-{i}".encode()).digest())
+        for i in range(4)
+    ]
+    short_store.probes.clear()
+    assert _eagle_lookup(short_store, 720, hashes_short_branch) == 256
+    assert len(short_store.probes) == 2
+
+
+@needs_fine_grained
+def test_lookup_probes_shorter_attention_group_tail_inside_its_full_block():
+    """With multiple attention groups of different block sizes (e.g. 640 and
+    128), an interior boundary of the coarser group can lie strictly inside a
+    full block of the finer group; lookup_partial must probe that finer group's
+    partial object so resolve_hit and LOAD both succeed."""
+    hbs, fine_bs, coarse_bs, lcm = 64, 128, 640, 640
+    coarse_spec = mla_attention_spec(
+        block_size=coarse_bs, num_kv_heads=1, head_size=1, dtype=torch.uint8,
+    )
+    fine_spec = full_attention_spec(
+        block_size=fine_bs, num_kv_heads=1, head_size=1, dtype=torch.uint8,
+    )
+    state_spec = mamba_spec(
+        block_size=lcm, shapes=((16,),), dtypes=(torch.uint8,),
+        mamba_cache_mode="align",
+    )
+    groups = [
+        cache_group(["coarse"], coarse_spec),
+        cache_group(["fine"], fine_spec),
+        cache_group(["mamba"], state_spec),
+    ]
+    coord = DfkvStoreCoordinator(groups, lcm, hbs, enable_partial_hash_hits=True)
+    hashes = [
+        BlockHash(hashlib.sha256(f"hetero-{i}".encode()).digest())
+        for i in range(4000 // hbs)
+    ]
+    coarse_view = coord.block_hashes_for_group(hashes, groups[0])
+    fine_view = coord.block_hashes_for_group(hashes, groups[1])
+
+    def _meta(g):
+        return KeyMetadata(
+            model_name="hetero", dp_size=1, dp_rank=-1, tp_size=1,
+            tp_rank=0 if g == 2 else -1, pcp_size=1, pcp_rank=0,
+            dcp_size=1, dcp_rank=0, pp_size=1, pp_rank=0,
+            group_id=g, pool_name="mamba" if g == 2 else "kv",
+        )
+
+    store = _Store()
+    boundary = 3264  # inside coarse block 5 [3200, 3840) and fine block 25 [3200, 3328)
+    for i in range(5):
+        store.objects[PoolKey(_meta(0), coarse_view[i].hex()).to_bytes()] = b"x"
+    for i in range(26):  # fine full blocks reach 3328 > 3264
+        store.objects[PoolKey(_meta(1), fine_view[i].hex()).to_bytes()] = b"x"
+    bh = hashes[boundary // hbs - 1].hex()
+    for g in (0, 1, 2):
+        store.objects[PoolKey(_meta(g), bh).to_bytes()] = b"x"
+
+    worker = SimpleNamespace(
+        coord=coord,
+        token_dbs=[
+            SimpleNamespace(metadata=_meta(g), block_size=group_block_size(grp))
+            for g, grp in enumerate(groups)
+        ],
+        client=store, tp_size=1, num_kv_head=1, _kv_cache_groups=groups,
+        _record_kv_connector_operation=lambda *a, **k: None,
+    )
+    # Probe 1 (leading == assumed: coarse=5, fine=26).
+    assert DfkvStoreWorker.lookup(worker, 3328, hashes)[0] == boundary
+    assert len(store.probes) == 1
+    # Probe 2 (leading < assumed: coarse=5 < 6, fine=26 < 31).
+    store.probes.clear()
+    assert DfkvStoreWorker.lookup(worker, 3968, hashes)[0] == boundary
+    assert len(store.probes) == 2
+
+    # Reverse direction: coarse full blocks (0..4 -> 3200) exceed fine full
+    # blocks (0..23 -> 3072), with checkpoint at 3136 inside coarse block 4.
+    rev_store = _Store()
+    rev_boundary = 3136
+    for i in range(5):
+        rev_store.objects[PoolKey(_meta(0), coarse_view[i].hex()).to_bytes()] = b"x"
+    for i in range(24):
+        rev_store.objects[PoolKey(_meta(1), fine_view[i].hex()).to_bytes()] = b"x"
+    rev_bh = hashes[rev_boundary // hbs - 1].hex()
+    for g in (0, 1, 2):
+        rev_store.objects[PoolKey(_meta(g), rev_bh).to_bytes()] = b"x"
+    worker.client = rev_store
+    assert DfkvStoreWorker.lookup(worker, 3968, hashes)[0] == rev_boundary
+    assert len(rev_store.probes) == 2
