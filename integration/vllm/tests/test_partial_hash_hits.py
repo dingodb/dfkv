@@ -291,9 +291,52 @@ def test_lookup_requires_every_dcp_namespace_of_a_whole_block():
     view = _coord().block_hashes_for_group(hashes, _groups()[ATTN])
     store, _ = _stored_checkpoint(skip={(ATTN, 3, view[7])})
     assert _lookup(store) == 0
-    # A second probe covers only the first block not stored whole.
-    assert len(store.probes) == 2
+    # Second probe covers only the first block not stored whole (block 7).
+    # Third probe falls back over full blocks 0..6: block 6 with states plus
+    # attention-only index keys for blocks 0..5.
+    assert len(store.probes) == 3
     assert len(store.probes[1]) == 7 * DCP + 3 * 7 * TP
+    assert len(store.probes[2]) == (7 * DCP + 3 * 7 * TP) + 6 * 7 * DCP
+
+
+@needs_fine_grained
+def test_lookup_finds_earlier_interior_checkpoint_across_multiple_full_blocks():
+    """Full attention blocks stored by a longer continuation must not hide an
+    earlier turn's interior checkpoint, even several full blocks back or above
+    an older on-grid state checkpoint."""
+    hashes = _hashes()
+    view = _coord().block_hashes_for_group(hashes, _groups()[ATTN])
+    b1 = 15 * LCM + 4 * HASH  # interior of full block 15
+
+    def _build_store(*, grid_state_at=()):
+        store = _Store()
+        # Turn 2 persisted full attention blocks 0..18 and only its own tail at B.
+        for r in range(DCP):
+            for i in range(19):
+                store.objects[_key(ATTN, r, view[i])] = b"x"
+            store.objects[_key(ATTN, r, hashes[b1 // HASH - 1])] = b"x"
+            store.objects[_key(ATTN, r, hashes[B // HASH - 1])] = b"x"
+        for c in (b1, B, *grid_state_at):
+            for g in STATE_GROUPS:
+                for r in range(TP):
+                    store.objects[_key(g, r, hashes[c // HASH - 1])] = b"x"
+        return store
+
+    # No grid checkpoint: fallback Stage A probes block 18 (attn+state) +
+    # blocks 0..17 (attn-only index), then Stage B verifies only B1's states.
+    store = _build_store()
+    assert _lookup(store, token_len=19 * LCM, hashes=hashes) == b1
+    assert len(store.probes) == 3
+    assert len(store.probes[1]) == (7 * DCP + 3 * 7 * TP) + 18 * 7 * DCP
+    assert len(store.probes[2]) == 3 * TP
+
+    # Older on-grid checkpoint at 5*LCM must not shadow the longer interior B1.
+    store = _build_store(grid_state_at=(5 * LCM,))
+    assert _lookup(store, token_len=19 * LCM, hashes=hashes) == b1
+    assert len(store.probes) == 3
+    # Only blocks 5..18 lie above the 5*LCM on-grid hit (block 18 + 13 indexed).
+    assert len(store.probes[1]) == (7 * DCP + 3 * 7 * TP) + 13 * 7 * DCP
+    assert len(store.probes[2]) == 3 * TP
 
 
 @needs_fine_grained
@@ -913,3 +956,148 @@ def test_eagle_partial_chunked_prefill_flushes_held_back_block(
 
     assert _eagle_lookup(store, prompt_tokens, hashes) == expected_hit
     assert len(store.probes) == 1
+
+
+@needs_fine_grained
+@pytest.mark.skipif(manager_api(), reason="legacy EAGLE drop-on-save contract")
+@pytest.mark.parametrize("mod_offset", [18, 53, 54])
+def test_eagle_partial_turn2_full_block_does_not_mask_turn1_replay(
+    monkeypatch, mod_offset
+):
+    """Reproduces multi-turn S2.3b: Turn 1 (P1 % 640 < 64) saves its partial
+    tail + Mamba checkpoint at N*640 - 64 inside block N-1; Turn 2 extends past
+    N*640 and persists full attention block N-1 without a Mamba checkpoint at
+    N*640. Replaying or branching from Turn 1 must still hit N*640 - 64."""
+    monkeypatch.setattr("torch.cuda.is_available", lambda: False)
+    n_blocks = 3
+    p1 = n_blocks * EAGLE_LCM + mod_offset
+    b1 = n_blocks * EAGLE_LCM - EAGLE_HASH  # inside block n_blocks - 1
+    p2 = p1 + 500
+    b2 = p2 // EAGLE_HASH * EAGLE_HASH - EAGLE_HASH  # inside block n_blocks
+
+    hashes_p2 = _eagle_hashes(p2)
+    hashes_p1 = hashes_p2[: p1 // EAGLE_HASH]
+    store = _Store()
+
+    turn1_sources = []
+    for rank in range(EAGLE_TP):
+        dbs1, pools1 = _eagle_databases(
+            rank,
+            lambda g, blk, r=rank: (
+                (20 + blk) if g == EAGLE_ATTN else (80 + blk + r * 10)
+            ),
+        )
+        turn1_sources.append(pools1)
+        sender1 = KVCacheStoreSendingThread(
+            store, _eagle_coord(), dbs1, EAGLE_LCM, rank, rank, EAGLE_TP,
+            "kv_producer", threading.Event(),
+            tp_sharded_groups=frozenset({EAGLE_STATE}),
+        )
+        job1 = ReqMeta(
+            req_id=f"turn1-{mod_offset}-{rank}",
+            token_len_chunk=n_blocks * EAGLE_LCM,
+            block_ids=(list(range(1, n_blocks + 2)), [0, 0, 7]),
+            block_hashes=hashes_p1,
+            can_save=True,
+            step_end=p1,
+            num_prompt_tokens=p1,
+            prefill_end_tokens=p1,
+            state_blocks={EAGLE_STATE: {b1: 7}},
+        )
+        sender1.add_stored_request(job1)
+        sender1._handle_request(job1)
+
+    # Turn 2 continues Turn 1 past n_blocks * EAGLE_LCM, persisting full
+    # attention block n_blocks - 1 and placing its own Mamba checkpoint at b2.
+    for rank in range(EAGLE_TP):
+        dbs2, _ = _eagle_databases(
+            rank,
+            lambda g, blk, r=rank: (
+                (20 + blk) if g == EAGLE_ATTN else (90 + blk + r * 10)
+            ),
+        )
+        sender2 = KVCacheStoreSendingThread(
+            store, _eagle_coord(), dbs2, EAGLE_LCM, rank, rank, EAGLE_TP,
+            "kv_producer", threading.Event(),
+            tp_sharded_groups=frozenset({EAGLE_STATE}),
+        )
+        job2 = ReqMeta(
+            req_id=f"turn2-{mod_offset}-{rank}",
+            token_len_chunk=n_blocks * EAGLE_LCM,
+            block_ids=(list(range(1, n_blocks + 3)), [0, 0, 0, 8]),
+            block_hashes=hashes_p2,
+            can_save=True,
+            step_end=p2,
+            num_prompt_tokens=p2,
+            prefill_end_tokens=p2,
+            state_blocks={EAGLE_STATE: {b2: 8}},
+        )
+        sender2.add_stored_request(job2)
+        sender2._handle_request(job2)
+
+    # Sanity check: full attention block n_blocks - 1 now exists, while no
+    # Mamba state exists at n_blocks * EAGLE_LCM.
+    full_last_hash = hashes_p1[n_blocks * EAGLE_LCM // EAGLE_HASH - 1]
+    assert PoolKey(
+        _eagle_metadata(EAGLE_ATTN), full_last_hash.hex()
+    ).to_bytes() in store.objects
+    for rank in range(EAGLE_TP):
+        assert PoolKey(
+            _eagle_metadata(EAGLE_STATE, rank), full_last_hash.hex()
+        ).to_bytes() not in store.objects
+
+    # Turn 3a: exact replay of Turn 1 (leading == assumed == n_blocks).
+    store.probes.clear()
+    assert _eagle_lookup(store, p1, hashes_p1) == b1
+    assert len(store.probes) == 2
+
+    # Turn 3b: short branch diverging after p1 (leading == assumed == n_blocks,
+    # lookup_len % EAGLE_LCM != 0).
+    p3_short = n_blocks * EAGLE_LCM + 200
+    hashes_short = list(hashes_p1) + [
+        BlockHash(hashlib.sha256(f"branch-short-{i}".encode()).digest())
+        for i in range(p3_short // EAGLE_HASH - len(hashes_p1))
+    ]
+    store.probes.clear()
+    assert _eagle_lookup(store, p3_short, hashes_short) == b1
+    assert len(store.probes) == 2
+
+    # Turn 3c: long branch diverging after p1 (leading == n_blocks < assumed).
+    p3_long = (n_blocks + 1) * EAGLE_LCM + 200
+    hashes_long = list(hashes_p1) + [
+        BlockHash(hashlib.sha256(f"branch-long-{i}".encode()).digest())
+        for i in range(p3_long // EAGLE_HASH - len(hashes_p1))
+    ]
+    store.probes.clear()
+    assert _eagle_lookup(store, p3_long, hashes_long) == b1
+    assert len(store.probes) == 3
+
+    # Verify LOAD of b1 restores exact attention blocks 0..n_blocks-1 and Mamba.
+    for rank in range(EAGLE_TP):
+        dbs, pools = _eagle_databases(rank, lambda g, blk: 0)
+        receiver = KVCacheStoreRecvingThread(
+            store, _eagle_coord(), dbs, EAGLE_LCM, tp_rank=rank,
+            ready_event=threading.Event(),
+        )
+        dest_attn = list(range(10, 10 + n_blocks))
+        receiver.load_request_sync(ReqMeta(
+            req_id=f"load-turn1-{mod_offset}-{rank}",
+            token_len_chunk=b1,
+            block_ids=(dest_attn, [9]),
+            block_hashes=hashes_p1,
+            load_spec=LoadSpec(0, b1, True, token_len=b1),
+        ))
+        assert receiver.get_and_clear_block_ids_with_load_errors() == set()
+
+        def block(pool, block_id):
+            return ctypes.string_at(
+                ctypes.addressof(pool) + block_id * BYTES, BYTES
+            )
+
+        for i, block_id in enumerate(dest_attn):
+            assert block(pools[EAGLE_ATTN], block_id) == block(
+                turn1_sources[0][EAGLE_ATTN], i + 1
+            )
+        assert block(pools[EAGLE_STATE], 9) == block(
+            turn1_sources[rank][EAGLE_STATE], 7
+        )

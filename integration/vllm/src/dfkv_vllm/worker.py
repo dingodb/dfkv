@@ -3690,12 +3690,17 @@ class DfkvStoreWorker:
             objects present under every rank namespace of their group.
 
             A hit inside an attention block needs that block stored under
-            the hit's own hash, so only these are probed: each attention
-            group's whole blocks and the interior hash boundaries of its
-            first block not stored whole, and each recurrent state at the
-            scheduler block boundaries below that and at those interior
-            boundaries. A second probe follows only when a whole block is
-            missing below ``token_len``.
+            the hit's own hash, so Probe 1 checks each attention group's
+            whole blocks, the interior hash boundaries of its block at
+            ``token_len``, and each recurrent state at the scheduler block
+            boundaries below that and at those interior boundaries. A second
+            probe follows when a whole block is missing below ``token_len``.
+            If recurrent-state groups are present and no state checkpoint
+            reached ``leading``, a fallback probes interior boundaries inside
+            the full blocks below ``leading`` (states inline for the
+            immediately preceding LCM block, attention-indexed for earlier
+            full blocks) so a later continuation storing whole attention
+            blocks cannot hide an earlier turn's interior checkpoint.
             """
             coord = self.coord
             hbs = coord.hash_block_size
@@ -3814,25 +3819,91 @@ class DfkvStoreWorker:
             ):
                 return 0
 
-            pool = ExternalCachedBlockPool(hbs, exists)
-            max_length = token_len
-            while max_length > 0:
-                hit = coord.find_longest_cache_hit(block_hashes, max_length, pool)
-                # LOAD reads a hit inside an attention block from the object
-                # stored under the hit's own hash; core may pair a state with
-                # a longer tail in that block.
-                if all(
-                    hit % block_sizes[g] == 0
-                    or (g, bytes(block_hashes[hit // hbs - 1])) in exists
-                    for g in attention_groups
-                ):
-                    logger.debug(
-                        "dfkv partial lookup: token_len=%d objects=%d -> "
-                        "hit_length=%d", token_len, len(exists), hit,
+            def resolve_hit() -> int:
+                pool = ExternalCachedBlockPool(hbs, exists)
+                max_length = token_len
+                while max_length > 0:
+                    hit = coord.find_longest_cache_hit(
+                        block_hashes, max_length, pool
                     )
-                    return hit
-                max_length = hit - hbs
-            return 0
+                    # LOAD reads a hit inside an attention block from the
+                    # object stored under the hit's own hash; core may pair
+                    # a state with a longer tail in that block.
+                    if all(
+                        hit % block_sizes[g] == 0
+                        or (g, bytes(block_hashes[hit // hbs - 1])) in exists
+                        for g in attention_groups
+                    ):
+                        return hit
+                    max_length = hit - hbs
+                return 0
+
+            hit = resolve_hit()
+            whole = min(
+                (leading[g] * block_sizes[g] for g in attention_groups),
+                default=0,
+            )
+            if state_groups and hit < whole:
+                prev_block_start = max(hit, (whole - 1) // lcm * lcm)
+                attn_order = sorted(
+                    attention_groups,
+                    key=lambda g: (len(group_namespaces(g)), -block_sizes[g]),
+                )
+                fallback_objects: list[tuple[int, int, BlockHash]] = []
+                filtered: list[tuple[int, int]] = []
+                for c in range(hit + hbs, whole + 1, hbs):
+                    if c % lcm == 0:
+                        continue
+                    h = block_hashes[c // hbs - 1]
+                    partial_attn = [
+                        g for g in attn_order if c % block_sizes[g] != 0
+                    ]
+                    if c > prev_block_start or not partial_attn:
+                        for g in partial_attn:
+                            fallback_objects.append(
+                                (g, (c - 1) // block_sizes[g], h)
+                            )
+                        for g in state_groups:
+                            fallback_objects.append(
+                                (g, (c - 1) // block_sizes[g], h)
+                            )
+                    else:
+                        fg = partial_attn[0]
+                        fallback_objects.append(
+                            (fg, (c - 1) // block_sizes[fg], h)
+                        )
+                        filtered.append((c, fg))
+                if fallback_objects:
+                    if not probe_objects(fallback_objects):
+                        return hit
+                    hit = resolve_hit()
+                    matched = [
+                        c for c, fg in filtered
+                        if c > hit
+                        and (fg, bytes(block_hashes[c // hbs - 1])) in exists
+                    ]
+                    if matched:
+                        verify_objects: list[tuple[int, int, BlockHash]] = []
+                        for c in matched:
+                            h = block_hashes[c // hbs - 1]
+                            for g in attention_groups:
+                                if c % block_sizes[g] != 0:
+                                    verify_objects.append(
+                                        (g, (c - 1) // block_sizes[g], h)
+                                    )
+                            for g in state_groups:
+                                verify_objects.append(
+                                    (g, (c - 1) // block_sizes[g], h)
+                                )
+                        if not probe_objects(verify_objects):
+                            return hit
+                        hit = resolve_hit()
+
+            logger.debug(
+                "dfkv partial lookup: token_len=%d objects=%d -> "
+                "hit_length=%d", token_len, len(exists), hit,
+            )
+            return hit
 
         def applied_ttl() -> int:
             if retain_ttl_s <= 0 or not first_candidate_keys:
