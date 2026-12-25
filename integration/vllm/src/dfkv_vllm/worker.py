@@ -87,6 +87,7 @@ from .cache_api import (
     resolve_dcp_group,
     store_group_ids,
     store_groups,
+    use_eagle_block_drop,
 )
 from .coordinator import (
     DfkvStoreCoordinator,
@@ -2823,18 +2824,7 @@ class DfkvStoreWorker:
 
         self._kv_cache_config = kv_cache_config
         manager_groups = manager_api(kv_cache_config)
-        spec_cfg = getattr(vllm_config, "speculative_config", None)
-        if spec_cfg is not None and callable(
-            getattr(spec_cfg, "use_eagle_block_drop", None)
-        ):
-            use_eagle = bool(spec_cfg.use_eagle_block_drop())
-        else:
-            use_eagle = not manager_groups and bool(
-                spec_cfg.use_eagle()
-                if spec_cfg is not None
-                and callable(getattr(spec_cfg, "use_eagle", None))
-                else False
-            ) and not getattr(spec_cfg, "disable_eagle_block_drop", False)
+        use_eagle = use_eagle_block_drop(vllm_config, kv_cache_config)
         self.coord = DfkvStoreCoordinator(
             self._kv_cache_groups,
             scheduler_block_size=self.block_size,
@@ -3790,6 +3780,15 @@ class DfkvStoreWorker:
                             block_hashes[c // hbs - 1],
                         ))
                         boundaries.add(c)
+                if len(attention_groups) > 1 and boundaries:
+                    for g in attention_groups:
+                        limit = full_blocks[g] * block_sizes[g]
+                        for c in sorted(boundaries):
+                            if c < limit and c % block_sizes[g] != 0:
+                                objects.append((
+                                    g, (c - 1) // block_sizes[g],
+                                    block_hashes[c // hbs - 1],
+                                ))
                 if with_full:
                     whole = min(
                         (full_blocks[g] * block_sizes[g] for g in attention_groups),

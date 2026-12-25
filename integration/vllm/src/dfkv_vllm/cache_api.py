@@ -63,6 +63,21 @@ def reusable_prefix_length(
     return token_limit // alignment_tokens * alignment_tokens
 
 
+def use_eagle_block_drop(vllm_config: Any, kv_cache_config: Any) -> bool:
+    """Whether EAGLE/MTP trailing-block drop is configured on this engine."""
+    spec_cfg = getattr(vllm_config, "speculative_config", None)
+    if spec_cfg is None:
+        return False
+    if callable(getattr(spec_cfg, "use_eagle_block_drop", None)):
+        return bool(spec_cfg.use_eagle_block_drop())
+    if manager_api(kv_cache_config):
+        return False
+    return bool(
+        callable(getattr(spec_cfg, "use_eagle", None))
+        and spec_cfg.use_eagle()
+    ) and not getattr(spec_cfg, "disable_eagle_block_drop", False)
+
+
 def _spec_layers(group: Any) -> tuple[tuple[str, KVCacheSpec], ...]:
     if manager_api(group):
         return tuple(sorted(group.kv_cache_specs.items()))

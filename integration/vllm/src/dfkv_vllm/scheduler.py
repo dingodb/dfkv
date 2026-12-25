@@ -23,7 +23,15 @@ from vllm.v1.request import Request
 
 from ._determinism import ensure_deterministic_block_hashing
 from ._telemetry import config as _tcfg
-from .cache_api import manager_api, store_group_ids
+from .cache_api import (
+    cache_group_view,
+    is_mamba_group,
+    manager_api,
+    resolve_dcp_group,
+    store_group_ids,
+    store_groups,
+    use_eagle_block_drop,
+)
 from .coordinator import partial_hash_hits_enabled
 from .data import (
     LoadSpec,
@@ -126,6 +134,9 @@ class DfkvStoreScheduler:
             if self._manager_groups
             else 0
         )
+        self._legacy_eagle_drop_unit = self._resolve_legacy_eagle_drop_unit(
+            vllm_config, kv_cache_config
+        )
         self._retention_interval = getattr(
             kv_cache_config, "prefix_cache_retention_interval", None
         )
@@ -148,6 +159,53 @@ class DfkvStoreScheduler:
         # req_id -> (requested_ttl_s, applied_ttl_s, cached_tokens) for TTL
         # requests; the applied TTL comes back from the worker's lookup.
         self._retention: dict[str, tuple[int, int, int]] = {}
+
+    def _resolve_legacy_eagle_drop_unit(
+        self,
+        vllm_config: VllmConfig,
+        kv_cache_config: KVCacheConfig,
+    ) -> int:
+        """Trailing token unit dropped by legacy EAGLE/MTP lookup.
+
+        Legacy engines enforce EAGLE's drop on SAVE rather than inside
+        ``DfkvStoreCoordinator.find_longest_cache_hit``. Cap scheduler lookups
+        by the same drop unit so a shorter prompt cannot reuse a longer
+        request's block within one drop unit of the prompt end.
+        """
+        if (
+            self._manager_groups
+            or getattr(vllm_config, "num_hash_lookahead_tokens", 0)
+            or not use_eagle_block_drop(vllm_config, kv_cache_config)
+        ):
+            return 0
+        parallel_config = getattr(vllm_config, "parallel_config", None)
+        dcp_size = getattr(parallel_config, "decode_context_parallel_size", 1) or 1
+        attn_views = []
+        eagle_attn_views = []
+        for group in store_groups(kv_cache_config):
+            resolved = resolve_dcp_group(group, dcp_size)
+            view = cache_group_view(resolved)
+            if not view.prefix_cacheable or is_mamba_group(view):
+                continue
+            attn_views.append(view)
+            if getattr(group, "is_eagle_group", False):
+                eagle_attn_views.append(view)
+        target_views = eagle_attn_views or attn_views
+        if not target_views:
+            return (
+                self._hash_block_size
+                if self._partial_hash_hits
+                else self._block_size
+            )
+        return max(
+            self._hash_block_size
+            if (
+                self._partial_hash_hits
+                and view.manager_cls.supports_fine_grained_hash_lookup
+            )
+            else view.block_size
+            for view in target_views
+        )
 
     def get_num_new_matched_tokens(
         self,
@@ -183,6 +241,13 @@ class DfkvStoreScheduler:
             token_len = min(
                 token_len,
                 len(request.block_hashes) * self._hash_block_size // align * align,
+            )
+        elif drop_unit := getattr(self, "_legacy_eagle_drop_unit", 0):
+            token_len = max(
+                0,
+                (request.num_tokens // drop_unit * drop_unit - drop_unit)
+                // align
+                * align,
             )
         else:
             token_len = (request.num_tokens - 1) // align * align
