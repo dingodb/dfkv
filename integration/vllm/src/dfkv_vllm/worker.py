@@ -3858,7 +3858,7 @@ class DfkvStoreWorker:
                     partial_attn = [
                         g for g in attn_order if c % block_sizes[g] != 0
                     ]
-                    if c > prev_block_start or not partial_attn:
+                    if c > prev_block_start:
                         for g in partial_attn:
                             fallback_objects.append(
                                 (g, (c - 1) // block_sizes[g], h)
@@ -3867,7 +3867,7 @@ class DfkvStoreWorker:
                             fallback_objects.append(
                                 (g, (c - 1) // block_sizes[g], h)
                             )
-                    else:
+                    elif partial_attn:
                         fg = partial_attn[0]
                         fallback_objects.append(
                             (fg, (c - 1) // block_sizes[fg], h)
@@ -3878,16 +3878,16 @@ class DfkvStoreWorker:
                         return hit
                     hit = resolve_hit()
                     matched = [
-                        c for c, fg in filtered
+                        (c, fg) for c, fg in filtered
                         if c > hit
                         and (fg, bytes(block_hashes[c // hbs - 1])) in exists
                     ]
                     if matched:
                         verify_objects: list[tuple[int, int, BlockHash]] = []
-                        for c in matched:
+                        for c, fg in matched:
                             h = block_hashes[c // hbs - 1]
                             for g in attention_groups:
-                                if c % block_sizes[g] != 0:
+                                if g != fg and c % block_sizes[g] != 0:
                                     verify_objects.append(
                                         (g, (c - 1) // block_sizes[g], h)
                                     )
