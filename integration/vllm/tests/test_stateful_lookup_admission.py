@@ -643,6 +643,7 @@ def hybrid_workers(monkeypatch):
     workers = []
     rank = [0]
     dcp_size = [1]
+    dcp_ranks = [None]
     monkeypatch.setattr(
         worker_module, "DfkvDeviceClient",
         lambda **kwargs: _MemoryClient(objects, kwargs["key_namespace"]),
@@ -655,7 +656,10 @@ def hybrid_workers(monkeypatch):
         worker_module, "apply_rank_local_rail_affinity",
         lambda *args: SimpleNamespace(enabled=False),
     )
-    monkeypatch.setattr(worker_module, "get_dp_engine_index", lambda config: 0)
+    monkeypatch.setattr(
+        worker_module, "get_dp_engine_index",
+        lambda config: getattr(config, "data_parallel_rank", 0),
+    )
     monkeypatch.setattr(
         worker_module, "get_tensor_model_parallel_rank", lambda: rank[0],
     )
@@ -674,6 +678,7 @@ def hybrid_workers(monkeypatch):
         worker_module, "get_dcp_group",
         lambda: SimpleNamespace(
             world_size=dcp_size[0], rank_in_group=rank[0] % dcp_size[0],
+            ranks=dcp_ranks[0],
         ),
     )
     monkeypatch.setattr(
@@ -691,8 +696,8 @@ def hybrid_workers(monkeypatch):
     monkeypatch.setenv("DFKV_CLIENT_NODE_DEDUP_GPU", "0")
     monkeypatch.setenv("DFKV_CLIENT_LOG_SUFFIX", "state-test")
 
-    def create(tp_rank, *, dcp=1, states=True, attention_block_size=None, scratch=False, kernel_tiles=1, wrapped_attention=False, num_blocks=4, kv_events=False, eagle_block_drop=False, num_hash_lookahead_tokens=0):
-        rank[0], dcp_size[0] = tp_rank, dcp
+    def create(tp_rank, *, dcp=1, states=True, attention_block_size=None, scratch=False, kernel_tiles=1, wrapped_attention=False, num_blocks=4, kv_events=False, eagle_block_drop=False, num_hash_lookahead_tokens=0, dp=1, dp_rank=0, dcp_group_ranks=None):
+        rank[0], dcp_size[0], dcp_ranks[0] = tp_rank, dcp, dcp_group_ranks
         physical_block_size = attention_block_size or BLOCK // dcp
         mla = mla_attention_spec(
             block_size=physical_block_size, num_kv_heads=1, head_size=1, dtype=torch.uint8,
@@ -735,7 +740,8 @@ def hybrid_workers(monkeypatch):
                 get_num_layers=lambda parallel: len(groups),
             ),
             parallel_config=SimpleNamespace(
-                data_parallel_size=1, pipeline_parallel_size=1, rank=tp_rank,
+                data_parallel_size=dp, data_parallel_rank=dp_rank,
+                pipeline_parallel_size=1, rank=tp_rank,
                 decode_context_parallel_size=dcp,
             ),
             kv_transfer_config=SimpleNamespace(
@@ -769,6 +775,28 @@ def hybrid_workers(monkeypatch):
     yield create, objects
     for worker in workers:
         worker.close()
+
+
+def test_dep8_singleton_dcp_groups_accept_dp_global_ranks(hybrid_workers, monkeypatch):
+    """TP-local rank 0 must coexist with each DP-global singleton DCP group."""
+    monkeypatch.setattr(
+        worker_module, "get_tensor_model_parallel_world_size", lambda: 1,
+    )
+    create, _ = hybrid_workers
+    for dp_rank in range(8):
+        worker, _ = create(
+            0, dp=8, dp_rank=dp_rank, dcp=1,
+            dcp_group_ranks=(dp_rank,), states=False,
+        )
+        assert worker.dp_rank == dp_rank
+        assert worker.dcp_rank == 0
+        assert worker._dcp_group_ranks == (dp_rank,)
+
+
+def test_dcp_membership_guard_still_fails_closed(hybrid_workers):
+    create, _ = hybrid_workers
+    with pytest.raises(RuntimeError, match="absent from DCP group"):
+        create(0, dcp=2, dcp_group_ranks=(2, 3), states=False)
 
 
 @pytest.mark.skipif(not manager_api(), reason="manager-owned cache API required")
