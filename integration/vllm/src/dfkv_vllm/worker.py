@@ -2476,8 +2476,12 @@ class DfkvStoreWorker:
         self._dcp_group_ranks = (
             tuple(group_ranks) if group_ranks is not None else None
         )
+        # DEP external LB keeps parallel_config.rank TP-local, while a
+        # singleton DCP group carries the DP-global rank. DCP=1 has no rank
+        # selection to validate; _dcp_group_rank still checks group length.
         if (
-            self._dcp_group_ranks is not None
+            self.dcp_size > 1
+            and self._dcp_group_ranks is not None
             and parallel_config.rank not in self._dcp_group_ranks
         ):
             raise RuntimeError(
