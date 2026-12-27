@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## 2.57.3 — 2026-12-27
+
+- vLLM connector (fix): apply the `parallel_config.rank` DCP group membership
+  guard only when `dcp_size > 1` so DEP external load-balancing workers with
+  `TP=1, DCP=1` (where `parallel_config.rank` stays TP-local `0` while
+  `get_dcp_group().ranks` carries the DP-global singleton `(dp_rank,)`)
+  initialize cleanly across all DP ranks; `DCP > 1` remains fail-closed.
+
 ## 2.57.2 — 2026-12-25
 
 - vLLM connector (fix): add a two-stage fallback in `lookup_partial()` over
