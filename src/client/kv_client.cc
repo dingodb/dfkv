@@ -1115,11 +1115,12 @@ void KVClient::NoteSeenView(const std::vector<MemberInfo>& placement) {
 }
 
 std::string KVClient::RouteFor(const std::string& key, RouteOp op,
-                               std::string_view route_key) {
+                               std::string_view route_key,
+                               ReadAttempt* attempt) {
   std::string check_owner;
   uint64_t set_episode = 0;
-  std::vector<std::string> sub{
-      RouteForUnchecked(key, op, &check_owner, &set_episode, route_key)};
+  std::vector<std::string> sub{RouteForUnchecked(
+      key, op, &check_owner, &set_episode, route_key, attempt)};
   if (check_owner.empty()) return sub[0];
   if (route_key.empty()) {
     CheckSubstituteReads({key}, {check_owner}, &sub);
@@ -1127,11 +1128,16 @@ std::string KVClient::RouteFor(const std::string& key, RouteOp op,
     const KvRouteKeys route_keys{route_key};
     CheckSubstituteReads({key}, {check_owner}, &sub, &route_keys);
   }
+  if (sub[0].empty()) {
+    if (attempt) *attempt = ReadAttempt{};
+    return "";
+  }
   // A SET on another episode's copy is tracked only once its check passed:
   // a refused one is not sent, and must not make the copy this client's own.
   if (set_episode != 0 && !sub[0].empty() &&
       !TrackReroute(check_owner, set_episode, key, sub[0])) {
     reroute_refused_.fetch_add(1, std::memory_order_relaxed);
+    if (attempt) *attempt = ReadAttempt{};
     return "";
   }
   return sub[0];
@@ -1139,55 +1145,81 @@ std::string KVClient::RouteFor(const std::string& key, RouteOp op,
 
 std::vector<std::string> KVClient::RouteReads(
     size_t n, const std::function<const std::string&(size_t)>& key_of,
-    const std::function<std::string_view(size_t)>& route_key_of, RouteOp op) {
+    const std::function<std::string_view(size_t)>& route_key_of, RouteOp op,
+    ReadAttempt* attempts, const DrainRead* drain,
+    const std::vector<size_t>* todo) {
+  const auto index = [&](size_t j) { return todo ? (*todo)[j] : j; };
   std::vector<std::string> routes(n);
+  if (drain) {
+    for (size_t j = 0; j < n; ++j) routes[j] = drain[index(j)].addr;
+    return routes;
+  }
   std::vector<size_t> at;
   std::vector<std::string> keys, owners, subs;
   for (size_t j = 0; j < n; ++j) {
+    const size_t i = index(j);
     std::string check_owner;
-    routes[j] = RouteForUnchecked(key_of(j), op, &check_owner, nullptr,
-                                  route_key_of(j));
+    routes[j] = RouteForUnchecked(key_of(i), op, &check_owner, nullptr,
+                                  route_key_of(i),
+                                  attempts ? attempts + i : nullptr);
     if (check_owner.empty()) continue;
     at.push_back(j);
-    keys.push_back(key_of(j));
+    keys.push_back(key_of(i));
     owners.push_back(std::move(check_owner));
     subs.push_back(routes[j]);
   }
   if (at.empty()) return routes;
   KvRouteKeys route_keys;
   bool anchored = false;
-  for (size_t j : at) anchored = anchored || !route_key_of(j).empty();
+  for (size_t j : at) anchored = anchored || !route_key_of(index(j)).empty();
   if (anchored) {
     route_keys.reserve(at.size());
-    for (size_t j : at) route_keys.push_back(route_key_of(j));
+    for (size_t j : at) route_keys.push_back(route_key_of(index(j)));
   }
   CheckSubstituteReads(keys, owners, &subs,
                        anchored ? &route_keys : nullptr);
-  for (size_t k = 0; k < at.size(); ++k) routes[at[k]] = std::move(subs[k]);
+  for (size_t k = 0; k < at.size(); ++k) {
+    routes[at[k]] = std::move(subs[k]);
+    if (routes[at[k]].empty() && attempts)
+      attempts[index(at[k])] = ReadAttempt{};
+  }
   return routes;
 }
 
 std::string KVClient::RouteForUnchecked(const std::string& key, RouteOp op,
                                         std::string* check_owner,
                                         uint64_t* set_episode,
-                                        std::string_view route_key) {
-  if (!reroute_on_ || t_drain_pass || t_route_to != nullptr)
+                                        std::string_view route_key,
+                                        ReadAttempt* attempt) {
+  if (attempt) *attempt = ReadAttempt{};
+  if (t_drain_pass || t_route_to != nullptr)
     return Route(key, route_key);
   const uint32_t hash = RouteHash(key, route_key);
-  std::string owner;
+  std::string owner_id, owner;
   {
     std::lock_guard<std::mutex> lk(ring_mu_);
-    std::string name;
-    if (!ring_.LookupHash(hash, &name)) return "";
-    const auto it = addr_.find(name);
+    if (!ring_.LookupHash(hash, &owner_id)) return "";
+    const auto it = addr_.find(owner_id);
     if (it == addr_.end()) return "";
     owner = it->second;
   }
-  if (!health_.AnyCooldown() || !gate_open_.load(std::memory_order_acquire))
+  auto record_owner = [&] {
+    if (!attempt) return;
+    attempt->origin = ReadOrigin::kWriteOwner;
+    attempt->owner_id = std::move(owner_id);
+    attempt->owner_addr = owner;
+  };
+  if (!reroute_on_ || !health_.AnyCooldown() ||
+      !gate_open_.load(std::memory_order_acquire)) {
+    record_owner();
     return owner;
+  }
   const uint64_t now = NowMs();
   const uint64_t episode = health_.CooldownUntil(owner, now);
-  if (episode == 0) return owner;
+  if (episode == 0) {
+    record_owner();
+    return owner;
+  }
   std::string sub;
   {
     std::lock_guard<std::mutex> lk(ring_mu_);
@@ -1195,6 +1227,7 @@ std::string KVClient::RouteForUnchecked(const std::string& key, RouteOp op,
   }
   if (sub.empty()) {
     reroutes_[kRrNone].fetch_add(1, std::memory_order_relaxed);
+    record_owner();
     return owner;  // as today: the cooling owner is skipped
   }
   // Revision 11: a copy this client did not write in the owner's current
@@ -1224,6 +1257,11 @@ std::string KVClient::RouteForUnchecked(const std::string& key, RouteOp op,
       *check_owner = owner;
       if (set_episode != nullptr) *set_episode = episode;
       reroutes_[kRrRetain].fetch_add(1, std::memory_order_relaxed);
+      if (attempt) {
+        attempt->origin = ReadOrigin::kSubstitute;
+        attempt->owner_id = std::move(owner_id);
+        attempt->owner_addr = std::move(owner);
+      }
       return sub;
     }
     if (!TrackReroute(owner, episode, key, sub)) {
@@ -1249,6 +1287,11 @@ std::string KVClient::RouteForUnchecked(const std::string& key, RouteOp op,
       : op == RouteOp::kPut   ? kRrPut
                               : kRrRetain;
   reroutes_[index].fetch_add(1, std::memory_order_relaxed);
+  if (attempt) {
+    attempt->origin = ReadOrigin::kSubstitute;
+    attempt->owner_id = std::move(owner_id);
+    attempt->owner_addr = std::move(owner);
+  }
   return sub;
 }
 
@@ -1699,7 +1742,8 @@ void KVClient::AddAskSetLocked(uint32_t hash, uint64_t now,
 }
 
 std::map<std::string, std::vector<size_t>> KVClient::PlanReadBack(
-    const std::vector<std::string>& keys, const KvRouteKeys* route_keys) {
+    const std::vector<std::string>& keys, const KvRouteKeys* route_keys,
+    const std::vector<ReadAttempt>* attempts) {
   std::map<std::string, std::vector<size_t>> plan;
   if (!readback_on_ || keys.empty()) return plan;
   const uint64_t now = NowMs();
@@ -1712,11 +1756,21 @@ std::map<std::string, std::vector<size_t>> KVClient::PlanReadBack(
   {
     std::lock_guard<std::mutex> lk(ring_mu_);
     for (size_t i = 0; i < keys.size(); ++i) {
+      if (attempts && i < attempts->size()) {
+        const ReadAttempt& a = (*attempts)[i];
+        if (!a.answered || a.origin != ReadOrigin::kWriteOwner ||
+            a.owner_id.empty() || a.owner_addr.empty())
+          continue;
+      }
       const uint32_t hash = RouteHash(keys[i], RouteKeyAt(route_keys, i));
       std::string o, p;
       if (!ring_.LookupHash(hash, &o)) continue;
       const auto oa = addr_.find(o);
       if (oa == addr_.end()) continue;
+      if (attempts && i < attempts->size()) {
+        const ReadAttempt& a = (*attempts)[i];
+        if (o != a.owner_id || oa->second != a.owner_addr) continue;
+      }
       std::string prev;
       if (now < held_until_ms_ && held_ring_.LookupHash(hash, &p)) {
         const auto pa = held_addr_.find(p);
@@ -2678,43 +2732,113 @@ void KVClient::CountDrainRead(bool hit) {
       .fetch_add(1, std::memory_order_relaxed);
 }
 
-// Scalar reads: the write owner first; after a miss, a draining full-ring
-// owner (the key may have been written before it drained).
+bool KVClient::IsOwnerGetMiss(ItemStatus status, const ReadAttempt& attempt) {
+  return attempt.answered && attempt.origin == ReadOrigin::kWriteOwner &&
+         status == ItemStatus::kNotFound;
+}
+
+bool KVClient::IsOwnerExistMiss(bool hit, Status status,
+                                const ReadAttempt& attempt) {
+  return !hit && attempt.answered &&
+         attempt.origin == ReadOrigin::kWriteOwner &&
+         (status == Status::kNotFound ||
+          (status == Status::kOk && attempt.has_exist_bit));
+}
+
+bool KVClient::ApproveDrainTarget(const std::string& key,
+                                  std::string_view route_key,
+                                  const ReadAttempt& attempt,
+                                  std::string* drainer_addr) const {
+  if (drainer_addr) drainer_addr->clear();
+  if (!attempt.answered || attempt.origin != ReadOrigin::kWriteOwner ||
+      t_drain_pass || t_route_to != nullptr || key.empty() ||
+      attempt.owner_id.empty() || attempt.owner_addr.empty() ||
+      !any_draining_.load(std::memory_order_relaxed))
+    return false;
+  const uint32_t hash = RouteHash(key, route_key);
+  std::lock_guard<std::mutex> lk(ring_mu_);
+  if (draining_.empty()) return false;
+  std::string cur_owner_id;
+  if (!ring_.LookupHash(hash, &cur_owner_id) ||
+      cur_owner_id != attempt.owner_id)
+    return false;
+  const auto oit = addr_.find(cur_owner_id);
+  if (oit == addr_.end() || oit->second != attempt.owner_addr) return false;
+  std::string drainer_id;
+  if (!full_ring_.LookupHash(hash, &drainer_id) ||
+      draining_.count(drainer_id) == 0)
+    return false;
+  const auto dit = addr_.find(drainer_id);
+  if (dit == addr_.end() || dit->second.empty() ||
+      dit->second == attempt.owner_addr)
+    return false;
+  if (drainer_addr) *drainer_addr = dit->second;
+  return true;
+}
+
+// Keep all approved drainers in one batch: the scheduler fans out by node,
+// and the minority-miss retry threshold applies to the entire fallback.
+template <typename Item>
+std::vector<KVClient::DrainRead> KVClient::PlanDrainGets(
+    const std::vector<Item>& items, const std::vector<bool>& hit,
+    const ItemStatus* st, const ReadAttempt* attempts) const {
+  std::vector<DrainRead> plan;
+  for (size_t i = 0; i < items.size(); ++i) {
+    if (hit[i] || !IsOwnerGetMiss(st[i], attempts[i])) continue;
+    std::string addr;
+    if (ApproveDrainTarget(items[i].key, items[i].route_key, attempts[i], &addr))
+      plan.push_back({i, std::move(addr)});
+  }
+  return plan;
+}
+
+// Scalar reads: the write owner first; only after the write-ring owner itself
+// answers not found, a draining full-ring owner (the key may have been written
+// before it drained).
 bool KVClient::GetDirect(const std::string& key, void* out, size_t n,
                          ItemStatus* status, std::string_view route_key) {
+  const bool need_attempt =
+      !t_drain_pass && t_route_to == nullptr &&
+      (readback_on_ || any_draining_.load(std::memory_order_relaxed));
+  ReadAttempt attempt;
   ItemStatus first = ItemStatus::kNoRoute;
-  if (GetDirectRouted(key, out, n, &first, route_key)) {
+  if (GetDirectRouted(key, out, n, &first, route_key,
+                      need_attempt ? &attempt : nullptr)) {
     if (status) *status = first;
     return true;
   }
   if (status) *status = first;
-  if (!t_drain_pass && !DrainRoute(key, route_key).empty()) {
-    ItemStatus second = ItemStatus::kNoRoute;
-    bool hit;
-    {
-      DrainPass pass;
-      hit = GetDirectRouted(key, out, n, &second, route_key);
-    }
-    CountDrainRead(hit);
-    if (hit) {
-      if (status) *status = second;
-      return true;
+  if (need_attempt && IsOwnerGetMiss(first, attempt)) {
+    std::string drainer;
+    if (ApproveDrainTarget(key, route_key, attempt, &drainer)) {
+      ItemStatus second = ItemStatus::kNoRoute;
+      bool hit;
+      {
+        RouteTo to(drainer);
+        hit = GetDirectRouted(key, out, n, &second, route_key, nullptr);
+      }
+      CountDrainRead(hit);
+      if (hit) {
+        if (status) *status = second;
+        return true;
+      }
     }
   }
   // Previous-owner read-back (stage B): only after the owner's not found.
-  if (!readback_on_ || first != ItemStatus::kNotFound || t_drain_pass ||
+  if (!readback_on_ || !IsOwnerGetMiss(first, attempt) || t_drain_pass ||
       t_route_to != nullptr)
     return false;
   KvRouteKeys route_keys;
   if (!route_key.empty()) route_keys.push_back(route_key);
-  const auto plan =
-      PlanReadBack({key}, route_keys.empty() ? nullptr : &route_keys);
+  const std::vector<ReadAttempt> attempts{attempt};
+  const auto plan = PlanReadBack(
+      {key}, route_keys.empty() ? nullptr : &route_keys, &attempts);
   if (plan.empty()) return false;
   ItemStatus back = ItemStatus::kNoRoute;
   bool hit;
   {
     RouteTo to(plan.begin()->first);
-    hit = GetDirectRouted(key, out, n, &back, route_key);
+    hit = GetDirectRouted(key, out, n, &back, route_key, nullptr);
   }
   CountReadBack(hit);
   if (back == ItemStatus::kLengthMismatch)
@@ -2725,31 +2849,42 @@ bool KVClient::GetDirect(const std::string& key, void* out, size_t n,
 
 bool KVClient::GetAutoDirect(const std::string& key, std::string* out,
                              size_t max_bytes, std::string_view route_key) {
+  const bool need_attempt =
+      !t_drain_pass && t_route_to == nullptr &&
+      (readback_on_ || any_draining_.load(std::memory_order_relaxed));
+  ReadAttempt attempt;
   ItemStatus first = ItemStatus::kNoRoute;
-  if (GetAutoDirectRouted(key, out, max_bytes, &first, route_key)) return true;
-  if (!t_drain_pass && !DrainRoute(key, route_key).empty()) {
-    ItemStatus second = ItemStatus::kNoRoute;
-    bool hit;
-    {
-      DrainPass pass;
-      hit = GetAutoDirectRouted(key, out, max_bytes, &second, route_key);
+  if (GetAutoDirectRouted(key, out, max_bytes, &first, route_key,
+                          need_attempt ? &attempt : nullptr))
+    return true;
+  if (need_attempt && IsOwnerGetMiss(first, attempt)) {
+    std::string drainer;
+    if (ApproveDrainTarget(key, route_key, attempt, &drainer)) {
+      ItemStatus second = ItemStatus::kNoRoute;
+      bool hit;
+      {
+        RouteTo to(drainer);
+        hit = GetAutoDirectRouted(key, out, max_bytes, &second, route_key,
+                                  nullptr);
+      }
+      CountDrainRead(hit);
+      if (hit) return true;
     }
-    CountDrainRead(hit);
-    if (hit) return true;
   }
-  if (!readback_on_ || first != ItemStatus::kNotFound || t_drain_pass ||
+  if (!readback_on_ || !IsOwnerGetMiss(first, attempt) || t_drain_pass ||
       t_route_to != nullptr)
     return false;
   KvRouteKeys route_keys;
   if (!route_key.empty()) route_keys.push_back(route_key);
-  const auto plan =
-      PlanReadBack({key}, route_keys.empty() ? nullptr : &route_keys);
+  const std::vector<ReadAttempt> attempts{attempt};
+  const auto plan = PlanReadBack(
+      {key}, route_keys.empty() ? nullptr : &route_keys, &attempts);
   if (plan.empty()) return false;
   ItemStatus back = ItemStatus::kNoRoute;
   bool hit;
   {
     RouteTo to(plan.begin()->first);
-    hit = GetAutoDirectRouted(key, out, max_bytes, &back, route_key);
+    hit = GetAutoDirectRouted(key, out, max_bytes, &back, route_key, nullptr);
   }
   CountReadBack(hit);
   if (back == ItemStatus::kLengthMismatch)
@@ -2760,38 +2895,49 @@ bool KVClient::GetAutoDirect(const std::string& key, std::string* out,
 bool KVClient::GetAutoDirect(const std::string& key, void* out, size_t cap,
                              size_t* out_len, ItemStatus* status,
                              std::string_view route_key) {
+  const bool need_attempt =
+      !t_drain_pass && t_route_to == nullptr &&
+      (readback_on_ || any_draining_.load(std::memory_order_relaxed));
+  ReadAttempt attempt;
   ItemStatus first = ItemStatus::kNoRoute;
-  if (GetAutoDirectRouted(key, out, cap, out_len, &first, route_key)) {
+  if (GetAutoDirectRouted(key, out, cap, out_len, &first, route_key,
+                          need_attempt ? &attempt : nullptr)) {
     if (status) *status = first;
     return true;
   }
   if (status) *status = first;
-  if (!t_drain_pass && !DrainRoute(key, route_key).empty()) {
-    ItemStatus second = ItemStatus::kNoRoute;
-    bool hit;
-    {
-      DrainPass pass;
-      hit = GetAutoDirectRouted(key, out, cap, out_len, &second, route_key);
-    }
-    CountDrainRead(hit);
-    if (hit) {
-      if (status) *status = second;
-      return true;
+  if (need_attempt && IsOwnerGetMiss(first, attempt)) {
+    std::string drainer;
+    if (ApproveDrainTarget(key, route_key, attempt, &drainer)) {
+      ItemStatus second = ItemStatus::kNoRoute;
+      bool hit;
+      {
+        RouteTo to(drainer);
+        hit = GetAutoDirectRouted(key, out, cap, out_len, &second, route_key,
+                                  nullptr);
+      }
+      CountDrainRead(hit);
+      if (hit) {
+        if (status) *status = second;
+        return true;
+      }
     }
   }
-  if (!readback_on_ || first != ItemStatus::kNotFound || t_drain_pass ||
+  if (!readback_on_ || !IsOwnerGetMiss(first, attempt) || t_drain_pass ||
       t_route_to != nullptr)
     return false;
   KvRouteKeys route_keys;
   if (!route_key.empty()) route_keys.push_back(route_key);
-  const auto plan =
-      PlanReadBack({key}, route_keys.empty() ? nullptr : &route_keys);
+  const std::vector<ReadAttempt> attempts{attempt};
+  const auto plan = PlanReadBack(
+      {key}, route_keys.empty() ? nullptr : &route_keys, &attempts);
   if (plan.empty()) return false;
   ItemStatus back = ItemStatus::kNoRoute;
   bool hit;
   {
     RouteTo to(plan.begin()->first);
-    hit = GetAutoDirectRouted(key, out, cap, out_len, &back, route_key);
+    hit = GetAutoDirectRouted(key, out, cap, out_len, &back, route_key,
+                              nullptr);
   }
   CountReadBack(hit);
   if (back == ItemStatus::kLengthMismatch)
@@ -2802,40 +2948,49 @@ bool KVClient::GetAutoDirect(const std::string& key, void* out, size_t cap,
 
 bool KVClient::ExistDirect(const std::string& key, Status* status,
                            std::string_view route_key) {
+  const bool need_attempt =
+      !t_drain_pass && t_route_to == nullptr &&
+      (readback_on_ || any_draining_.load(std::memory_order_relaxed));
+  ReadAttempt attempt;
   Status first = Status::kInvalid;
-  if (ExistDirectRouted(key, &first, route_key)) {
+  if (ExistDirectRouted(key, &first, route_key,
+                        need_attempt ? &attempt : nullptr)) {
     if (status) *status = first;
     return true;
   }
   if (status) *status = first;
-  if (!t_drain_pass && !DrainRoute(key, route_key).empty()) {
-    Status second = Status::kInvalid;
-    bool hit;
-    {
-      DrainPass pass;
-      hit = ExistDirectRouted(key, &second, route_key);
-    }
-    CountDrainRead(hit);
-    if (hit) {
-      if (status) *status = second;
-      return true;
+  if (need_attempt && IsOwnerExistMiss(false, first, attempt)) {
+    std::string drainer;
+    if (ApproveDrainTarget(key, route_key, attempt, &drainer)) {
+      Status second = Status::kInvalid;
+      bool hit;
+      {
+        RouteTo to(drainer);
+        hit = ExistDirectRouted(key, &second, route_key, nullptr);
+      }
+      CountDrainRead(hit);
+      if (hit) {
+        if (status) *status = second;
+        return true;
+      }
     }
   }
   // The owner answered and does not hold it (EXIST reports an absent key as
-  // kOk, not present).
-  if (!readback_on_ || first != Status::kOk || t_drain_pass ||
-      t_route_to != nullptr)
+  // kOk with exists=false, or kNotFound).
+  if (!readback_on_ || !IsOwnerExistMiss(false, first, attempt) ||
+      t_drain_pass || t_route_to != nullptr)
     return false;
   KvRouteKeys route_keys;
   if (!route_key.empty()) route_keys.push_back(route_key);
-  const auto plan =
-      PlanReadBack({key}, route_keys.empty() ? nullptr : &route_keys);
+  const std::vector<ReadAttempt> attempts{attempt};
+  const auto plan = PlanReadBack(
+      {key}, route_keys.empty() ? nullptr : &route_keys, &attempts);
   if (plan.empty()) return false;
   Status back = Status::kInvalid;
   bool hit;
   {
     RouteTo to(plan.begin()->first);
-    hit = ExistDirectRouted(key, &back, route_key);
+    hit = ExistDirectRouted(key, &back, route_key, nullptr);
   }
   CountReadBack(hit);
   if (hit && status) *status = back;
@@ -2867,52 +3022,64 @@ bool KVClient::RemoveDirect(const std::string& key,
   return ok && drained;
 }
 
-// Batch reads: the TCP bodies call the scalar forms above, which already
-// ask drainers; the RDMA (pipelined) bodies route in batches, so their
-// misses owned by a draining member go there in one more batch.
+// Batch reads: both TCP (per-item *DirectRouted fan-out) and RDMA (pipelined)
+// run the primary pass first; only items that the write-ring owner itself
+// answered not found and whose full-ring owner still drains go to their
+// approved drainer in a second batch.
 std::vector<bool> KVClient::BatchGetDirect(
     const std::vector<KvGetItem>& items,
     const std::function<void(size_t)>& on_hit, ItemStatus* st) {
-  // Read-back needs each key's answer, also when the caller wants none.
+  const bool check_drain =
+      !t_drain_pass && t_route_to == nullptr &&
+      any_draining_.load(std::memory_order_relaxed);
+  const bool track =
+      !t_drain_pass && t_route_to == nullptr && (check_drain || readback_on_);
+  // Drain fallback and read-back both need each key's primary answer and
+  // origin, also when the caller wants no status output.
   std::vector<ItemStatus> own;
-  if (!st && readback_on_) {
+  if (!st && track) {
     own.assign(items.size(), ItemStatus::kNoRoute);
     st = own.data();
   }
-  std::vector<bool> hit = BatchGetDirectRouted(items, on_hit, st);
+  std::vector<ReadAttempt> own_attempts(track ? items.size() : 0);
+  ReadAttempt* attempts =
+      track && !items.empty() ? own_attempts.data() : nullptr;
+  std::vector<bool> hit = BatchGetDirectRouted(items, on_hit, st, attempts);
   std::vector<ItemStatus> first;
-  if (st) first.assign(st, st + items.size());
-  const std::vector<size_t> again = DrainerOwned(
-      items.size(), &hit,
-      [&](size_t i) -> const std::string& { return items[i].key; },
-      [&](size_t i) { return items[i].route_key; });
-  if (!again.empty()) {
-    std::vector<KvGetItem> sub;
-    sub.reserve(again.size());
-    for (size_t i : again) sub.push_back(items[i]);
-    std::vector<ItemStatus> sub_st(sub.size(), ItemStatus::kNoRoute);
-    std::vector<bool> sub_hit;
-    {
-      DrainPass pass;
-      sub_hit = BatchGetDirectRouted(
-          sub, on_hit ? std::function<void(size_t)>([&](size_t m) { on_hit(again[m]); })
-                      : std::function<void(size_t)>(),
-          sub_st.data());
-    }
-    for (size_t m = 0; m < again.size(); ++m) {
-      CountDrainRead(sub_hit[m]);
-      if (!sub_hit[m]) continue;
-      hit[again[m]] = true;
-      if (st) st[again[m]] = sub_st[m];
+  if (st && readback_on_) first.assign(st, st + items.size());
+  if (check_drain && st && attempts) {
+    const auto plan = PlanDrainGets(items, hit, st, attempts);
+    if (!plan.empty()) {
+      std::vector<KvGetItem> sub;
+      sub.reserve(plan.size());
+      for (const auto& target : plan) sub.push_back(items[target.index]);
+      std::vector<ItemStatus> sub_st(sub.size(), ItemStatus::kNoRoute);
+      const auto sub_hit = BatchGetDirectRouted(
+          sub,
+          on_hit ? std::function<void(size_t)>(
+                       [&](size_t m) { on_hit(plan[m].index); })
+                 : std::function<void(size_t)>(),
+          sub_st.data(), nullptr, plan.data());
+      for (size_t m = 0; m < plan.size(); ++m) {
+        CountDrainRead(sub_hit[m]);
+        if (!sub_hit[m]) continue;
+        const size_t i = plan[m].index;
+        hit[i] = true;
+        st[i] = sub_st[m];
+      }
     }
   }
-  if (!readback_on_ || t_drain_pass || t_route_to != nullptr || !st) return hit;
+  if (!readback_on_ || t_drain_pass || t_route_to != nullptr || !st ||
+      !attempts)
+    return hit;
   std::vector<size_t> missed;
   std::vector<std::string> missed_keys;
+  std::vector<ReadAttempt> missed_attempts;
   for (size_t i = 0; i < items.size(); ++i)
-    if (!hit[i] && first[i] == ItemStatus::kNotFound) {
+    if (!hit[i] && IsOwnerGetMiss(first[i], attempts[i])) {
       missed.push_back(i);
       missed_keys.push_back(items[i].key);
+      missed_attempts.push_back(attempts[i]);
     }
   KvRouteKeys missed_routes;
   bool anchored = false;
@@ -2922,7 +3089,8 @@ std::vector<bool> KVClient::BatchGetDirect(
     for (size_t i : missed) missed_routes.push_back(items[i].route_key);
   }
   for (const auto& [prev, pos] : PlanReadBack(
-           missed_keys, anchored ? &missed_routes : nullptr)) {
+           missed_keys, anchored ? &missed_routes : nullptr,
+           &missed_attempts)) {
     std::vector<KvGetItem> sub;
     for (size_t m : pos) sub.push_back(items[missed[m]]);
     std::vector<ItemStatus> sub_st(sub.size(), ItemStatus::kNoRoute);
@@ -2934,7 +3102,7 @@ std::vector<bool> KVClient::BatchGetDirect(
           on_hit ? std::function<void(size_t)>(
                        [&](size_t k) { on_hit(missed[pos[k]]); })
                  : std::function<void(size_t)>(),
-          sub_st.data());
+          sub_st.data(), nullptr);
     }
     for (size_t k = 0; k < pos.size(); ++k) {
       CountReadBack(sub_hit[k]);
@@ -2951,50 +3119,59 @@ std::vector<bool> KVClient::BatchGetDirect(
 std::vector<bool> KVClient::BatchGetAutoDirect(
     const std::vector<KvGetItem>& items, std::vector<size_t>* out_lens,
     const std::function<void(size_t, size_t)>& on_hit, ItemStatus* st) {
+  const bool check_drain =
+      !t_drain_pass && t_route_to == nullptr &&
+      any_draining_.load(std::memory_order_relaxed);
+  const bool track =
+      !t_drain_pass && t_route_to == nullptr && (check_drain || readback_on_);
   std::vector<ItemStatus> own;
-  if (!st && readback_on_) {
+  if (!st && track) {
     own.assign(items.size(), ItemStatus::kNoRoute);
     st = own.data();
   }
-  std::vector<bool> hit = BatchGetAutoDirectRouted(items, out_lens, on_hit, st);
+  std::vector<ReadAttempt> own_attempts(track ? items.size() : 0);
+  ReadAttempt* attempts =
+      track && !items.empty() ? own_attempts.data() : nullptr;
+  std::vector<bool> hit =
+      BatchGetAutoDirectRouted(items, out_lens, on_hit, st, attempts);
   std::vector<ItemStatus> first;
-  if (st) first.assign(st, st + items.size());
-  const std::vector<size_t> again = DrainerOwned(
-      items.size(), &hit,
-      [&](size_t i) -> const std::string& { return items[i].key; },
-      [&](size_t i) { return items[i].route_key; });
-  if (!again.empty()) {
-    std::vector<KvGetItem> sub;
-    sub.reserve(again.size());
-    for (size_t i : again) sub.push_back(items[i]);
-    std::vector<ItemStatus> sub_st(sub.size(), ItemStatus::kNoRoute);
-    std::vector<size_t> sub_lens;
-    std::vector<bool> sub_hit;
-    {
-      DrainPass pass;
-      sub_hit = BatchGetAutoDirectRouted(
+  if (st && readback_on_) first.assign(st, st + items.size());
+  if (check_drain && st && attempts) {
+    const auto plan = PlanDrainGets(items, hit, st, attempts);
+    if (!plan.empty()) {
+      std::vector<KvGetItem> sub;
+      sub.reserve(plan.size());
+      for (const auto& target : plan) sub.push_back(items[target.index]);
+      std::vector<ItemStatus> sub_st(sub.size(), ItemStatus::kNoRoute);
+      std::vector<size_t> sub_lens;
+      const auto sub_hit = BatchGetAutoDirectRouted(
           sub, &sub_lens,
           on_hit ? std::function<void(size_t, size_t)>(
-                       [&](size_t m, size_t len) { on_hit(again[m], len); })
+                       [&](size_t m, size_t len) { on_hit(plan[m].index, len); })
                  : std::function<void(size_t, size_t)>(),
-          sub_st.data());
-    }
-    for (size_t m = 0; m < again.size(); ++m) {
-      CountDrainRead(sub_hit[m]);
-      if (!sub_hit[m]) continue;
-      hit[again[m]] = true;
-      if (st) st[again[m]] = sub_st[m];
-      if (out_lens && again[m] < out_lens->size() && m < sub_lens.size())
-        (*out_lens)[again[m]] = sub_lens[m];
+          sub_st.data(), nullptr, plan.data());
+      for (size_t m = 0; m < plan.size(); ++m) {
+        CountDrainRead(sub_hit[m]);
+        if (!sub_hit[m]) continue;
+        const size_t i = plan[m].index;
+        hit[i] = true;
+        st[i] = sub_st[m];
+        if (out_lens && i < out_lens->size() && m < sub_lens.size())
+          (*out_lens)[i] = sub_lens[m];
+      }
     }
   }
-  if (!readback_on_ || t_drain_pass || t_route_to != nullptr || !st) return hit;
+  if (!readback_on_ || t_drain_pass || t_route_to != nullptr || !st ||
+      !attempts)
+    return hit;
   std::vector<size_t> missed;
   std::vector<std::string> missed_keys;
+  std::vector<ReadAttempt> missed_attempts;
   for (size_t i = 0; i < items.size(); ++i)
-    if (!hit[i] && first[i] == ItemStatus::kNotFound) {
+    if (!hit[i] && IsOwnerGetMiss(first[i], attempts[i])) {
       missed.push_back(i);
       missed_keys.push_back(items[i].key);
+      missed_attempts.push_back(attempts[i]);
     }
   KvRouteKeys missed_routes;
   bool anchored = false;
@@ -3004,7 +3181,8 @@ std::vector<bool> KVClient::BatchGetAutoDirect(
     for (size_t i : missed) missed_routes.push_back(items[i].route_key);
   }
   for (const auto& [prev, pos] : PlanReadBack(
-           missed_keys, anchored ? &missed_routes : nullptr)) {
+           missed_keys, anchored ? &missed_routes : nullptr,
+           &missed_attempts)) {
     std::vector<KvGetItem> sub;
     for (size_t m : pos) sub.push_back(items[missed[m]]);
     std::vector<ItemStatus> sub_st(sub.size(), ItemStatus::kNoRoute);
@@ -3017,7 +3195,7 @@ std::vector<bool> KVClient::BatchGetAutoDirect(
           on_hit ? std::function<void(size_t, size_t)>(
                        [&](size_t k, size_t len) { on_hit(missed[pos[k]], len); })
                  : std::function<void(size_t, size_t)>(),
-          sub_st.data());
+          sub_st.data(), nullptr);
     }
     for (size_t k = 0; k < pos.size(); ++k) {
       CountReadBack(sub_hit[k]);
@@ -3038,45 +3216,55 @@ std::vector<bool> KVClient::BatchGetAutoDirect(
 std::vector<bool> KVClient::BatchGetAutoSgDirect(
     const std::vector<KvGetItemSg>& items, std::vector<size_t>* out_lens,
     ItemStatus* st) {
+  const bool check_drain =
+      !t_drain_pass && t_route_to == nullptr &&
+      any_draining_.load(std::memory_order_relaxed);
+  const bool track =
+      !t_drain_pass && t_route_to == nullptr && (check_drain || readback_on_);
   std::vector<ItemStatus> own;
-  if (!st && readback_on_) {
+  if (!st && track) {
     own.assign(items.size(), ItemStatus::kNoRoute);
     st = own.data();
   }
-  std::vector<bool> hit = BatchGetAutoSgDirectRouted(items, out_lens, st);
+  std::vector<ReadAttempt> own_attempts(track ? items.size() : 0);
+  ReadAttempt* attempts =
+      track && !items.empty() ? own_attempts.data() : nullptr;
+  std::vector<bool> hit =
+      BatchGetAutoSgDirectRouted(items, out_lens, st, attempts);
   std::vector<ItemStatus> first;
-  if (st) first.assign(st, st + items.size());
-  const std::vector<size_t> again = DrainerOwned(
-      items.size(), &hit,
-      [&](size_t i) -> const std::string& { return items[i].key; },
-      [&](size_t i) { return items[i].route_key; });
-  if (!again.empty()) {
-    std::vector<KvGetItemSg> sub;
-    sub.reserve(again.size());
-    for (size_t i : again) sub.push_back(items[i]);
-    std::vector<ItemStatus> sub_st(sub.size(), ItemStatus::kNoRoute);
-    std::vector<size_t> sub_lens;
-    std::vector<bool> sub_hit;
-    {
-      DrainPass pass;
-      sub_hit = BatchGetAutoSgDirectRouted(sub, &sub_lens, sub_st.data());
-    }
-    for (size_t m = 0; m < again.size(); ++m) {
-      CountDrainRead(sub_hit[m]);
-      if (!sub_hit[m]) continue;
-      hit[again[m]] = true;
-      if (st) st[again[m]] = sub_st[m];
-      if (out_lens && again[m] < out_lens->size() && m < sub_lens.size())
-        (*out_lens)[again[m]] = sub_lens[m];
+  if (st && readback_on_) first.assign(st, st + items.size());
+  if (check_drain && st && attempts) {
+    const auto plan = PlanDrainGets(items, hit, st, attempts);
+    if (!plan.empty()) {
+      std::vector<KvGetItemSg> sub;
+      sub.reserve(plan.size());
+      for (const auto& target : plan) sub.push_back(items[target.index]);
+      std::vector<ItemStatus> sub_st(sub.size(), ItemStatus::kNoRoute);
+      std::vector<size_t> sub_lens;
+      const auto sub_hit = BatchGetAutoSgDirectRouted(
+          sub, &sub_lens, sub_st.data(), nullptr, plan.data());
+      for (size_t m = 0; m < plan.size(); ++m) {
+        CountDrainRead(sub_hit[m]);
+        if (!sub_hit[m]) continue;
+        const size_t i = plan[m].index;
+        hit[i] = true;
+        st[i] = sub_st[m];
+        if (out_lens && i < out_lens->size() && m < sub_lens.size())
+          (*out_lens)[i] = sub_lens[m];
+      }
     }
   }
-  if (!readback_on_ || t_drain_pass || t_route_to != nullptr || !st) return hit;
+  if (!readback_on_ || t_drain_pass || t_route_to != nullptr || !st ||
+      !attempts)
+    return hit;
   std::vector<size_t> missed;
   std::vector<std::string> missed_keys;
+  std::vector<ReadAttempt> missed_attempts;
   for (size_t i = 0; i < items.size(); ++i)
-    if (!hit[i] && first[i] == ItemStatus::kNotFound) {
+    if (!hit[i] && IsOwnerGetMiss(first[i], attempts[i])) {
       missed.push_back(i);
       missed_keys.push_back(items[i].key);
+      missed_attempts.push_back(attempts[i]);
     }
   KvRouteKeys missed_routes;
   bool anchored = false;
@@ -3086,7 +3274,8 @@ std::vector<bool> KVClient::BatchGetAutoSgDirect(
     for (size_t i : missed) missed_routes.push_back(items[i].route_key);
   }
   for (const auto& [prev, pos] : PlanReadBack(
-           missed_keys, anchored ? &missed_routes : nullptr)) {
+           missed_keys, anchored ? &missed_routes : nullptr,
+           &missed_attempts)) {
     std::vector<KvGetItemSg> sub;
     for (size_t m : pos) sub.push_back(items[missed[m]]);
     std::vector<ItemStatus> sub_st(sub.size(), ItemStatus::kNoRoute);
@@ -3094,7 +3283,8 @@ std::vector<bool> KVClient::BatchGetAutoSgDirect(
     std::vector<bool> sub_hit;
     {
       RouteTo to(prev);
-      sub_hit = BatchGetAutoSgDirectRouted(sub, &sub_lens, sub_st.data());
+      sub_hit =
+          BatchGetAutoSgDirectRouted(sub, &sub_lens, sub_st.data(), nullptr);
     }
     for (size_t k = 0; k < pos.size(); ++k) {
       CountReadBack(sub_hit[k]);
@@ -3114,46 +3304,57 @@ std::vector<bool> KVClient::BatchGetAutoSgDirect(
 std::vector<bool> KVClient::BatchExistDirect(
     const std::vector<std::string>& keys, std::vector<Status>* statuses,
     const KvRouteKeys* route_keys) {
+  const bool check_drain =
+      !t_drain_pass && t_route_to == nullptr &&
+      any_draining_.load(std::memory_order_relaxed);
+  const bool track =
+      !t_drain_pass && t_route_to == nullptr && (check_drain || readback_on_);
   std::vector<Status> own;
-  if (!statuses && readback_on_) statuses = &own;
-  std::vector<bool> hit = BatchExistDirectRouted(keys, statuses, route_keys);
+  if (!statuses && track) statuses = &own;
+  std::vector<ReadAttempt> own_attempts(track ? keys.size() : 0);
+  ReadAttempt* attempts =
+      track && !keys.empty() ? own_attempts.data() : nullptr;
+  std::vector<bool> hit =
+      BatchExistDirectRouted(keys, statuses, route_keys, attempts);
   std::vector<Status> first;
-  if (statuses) first = *statuses;
-  const std::vector<size_t> again = DrainerOwned(
-      keys.size(), &hit, [&](size_t i) -> const std::string& { return keys[i]; },
-      [&](size_t i) { return RouteKeyAt(route_keys, i); });
-  if (!again.empty()) {
+  if (statuses && readback_on_) first = *statuses;
+  if (check_drain && statuses && attempts) {
+    std::vector<DrainRead> plan;
     std::vector<std::string> sub;
-    KvRouteKeys sub_routes;
-    sub.reserve(again.size());
-    if (route_keys) sub_routes.reserve(again.size());
-    for (size_t i : again) {
-      sub.push_back(keys[i]);
-      if (route_keys) sub_routes.push_back((*route_keys)[i]);
+    for (size_t i = 0; i < keys.size() && i < statuses->size(); ++i) {
+      if (!IsOwnerExistMiss(hit[i], (*statuses)[i], attempts[i])) continue;
+      std::string addr;
+      if (ApproveDrainTarget(keys[i], RouteKeyAt(route_keys, i), attempts[i],
+                             &addr)) {
+        plan.push_back({i, std::move(addr)});
+        sub.push_back(keys[i]);
+      }
     }
-    std::vector<Status> sub_st;
-    std::vector<bool> sub_hit;
-    {
-      DrainPass pass;
-      sub_hit = BatchExistDirectRouted(sub, statuses ? &sub_st : nullptr,
-                                       route_keys ? &sub_routes : nullptr);
-    }
-    for (size_t m = 0; m < again.size(); ++m) {
-      CountDrainRead(sub_hit[m]);
-      if (!sub_hit[m]) continue;
-      hit[again[m]] = true;
-      if (statuses && again[m] < statuses->size() && m < sub_st.size())
-        (*statuses)[again[m]] = sub_st[m];
+    if (!plan.empty()) {
+      std::vector<Status> sub_st;
+      // The anchor was used to approve each address. No new lookup is needed.
+      const auto sub_hit = BatchExistDirectRouted(
+          sub, &sub_st, nullptr, nullptr, plan.data());
+      for (size_t m = 0; m < plan.size(); ++m) {
+        CountDrainRead(sub_hit[m]);
+        if (!sub_hit[m]) continue;
+        const size_t i = plan[m].index;
+        hit[i] = true;
+        if (m < sub_st.size()) (*statuses)[i] = sub_st[m];
+      }
     }
   }
-  if (!readback_on_ || t_drain_pass || t_route_to != nullptr || !statuses)
+  if (!readback_on_ || t_drain_pass || t_route_to != nullptr || !statuses ||
+      !attempts)
     return hit;
   std::vector<size_t> missed;
   std::vector<std::string> missed_keys;
+  std::vector<ReadAttempt> missed_attempts;
   for (size_t i = 0; i < keys.size() && i < first.size(); ++i)
-    if (!hit[i] && (first[i] == Status::kNotFound || first[i] == Status::kOk)) {
+    if (!hit[i] && IsOwnerExistMiss(false, first[i], attempts[i])) {
       missed.push_back(i);
       missed_keys.push_back(keys[i]);
+      missed_attempts.push_back(attempts[i]);
     }
   KvRouteKeys missed_routes;
   if (route_keys) {
@@ -3161,7 +3362,8 @@ std::vector<bool> KVClient::BatchExistDirect(
     for (size_t i : missed) missed_routes.push_back((*route_keys)[i]);
   }
   for (const auto& [prev, pos] : PlanReadBack(
-           missed_keys, route_keys ? &missed_routes : nullptr)) {
+           missed_keys, route_keys ? &missed_routes : nullptr,
+           &missed_attempts)) {
     std::vector<std::string> sub;
     KvRouteKeys sub_routes;
     if (route_keys) sub_routes.reserve(pos.size());
@@ -3173,8 +3375,8 @@ std::vector<bool> KVClient::BatchExistDirect(
     std::vector<bool> sub_hit;
     {
       RouteTo to(prev);
-      sub_hit = BatchExistDirectRouted(sub, &sub_st,
-                                       route_keys ? &sub_routes : nullptr);
+      sub_hit = BatchExistDirectRouted(
+          sub, &sub_st, route_keys ? &sub_routes : nullptr, nullptr);
     }
     for (size_t k = 0; k < pos.size(); ++k) {
       CountReadBack(sub_hit[k]);
@@ -3235,13 +3437,15 @@ bool KVClient::Get(const std::string& key, void* out, size_t n) {
 
 bool KVClient::GetDirectRouted(const std::string& key, void* out, size_t n,
                                ItemStatus* status,
-                               std::string_view route_key) {
+                               std::string_view route_key,
+                               ReadAttempt* attempt) {
+  if (attempt) *attempt = ReadAttempt{};
   ItemStatus unused;
   ItemStatus& outcome = status ? *status : unused;
   outcome = ItemStatus::kBadArgument;
   if (key.empty()) return false;  // as PUT
   outcome = ItemStatus::kNoRoute;
-  std::string node = RouteFor(key, RouteOp::kGet, route_key);
+  std::string node = RouteFor(key, RouteOp::kGet, route_key, attempt);
   if (node.empty()) return false;
   outcome = ItemStatus::kPeerCooling;
   uint64_t now = NowMs();
@@ -3253,11 +3457,16 @@ bool KVClient::GetDirectRouted(const std::string& key, void* out, size_t n,
       RangeDst{n ? out : nullptr, n, ClassifyDestination(out, n),
                /*exact=*/true}};
   std::vector<uint64_t> value_lens;
-  const Status st = t_->RangeInto(node, keys, dsts, &value_lens)[0];
+  const std::vector<Status> sts = t_->RangeInto(node, keys, dsts, &value_lens);
+  const Status st = sts.empty() ? Status::kInvalid : sts[0];
   if (!value_lens.empty()) value_len = value_lens[0];
-  outcome = ReadItemStatus(st, value_len, n, /*exact=*/true);
+  const bool complete = !sts.empty() && (st != Status::kOk || !value_lens.empty());
+  outcome = complete ? ReadItemStatus(st, value_len, n, /*exact=*/true)
+                     : ItemStatus::kInvalid;
+  if (attempt && complete) attempt->answered = true;
+  // An empty reply is neutral. Report it too, to release a recovery trial.
   ReportPeer(node, st);
-  if (st == Status::kIOError) {
+  if (st == Status::kIOError || !complete) {
     return false;
   }
   return st == Status::kOk && value_len == n;
@@ -3274,11 +3483,18 @@ bool KVClient::GetAuto(const std::string& key, std::string* out,
 
 bool KVClient::GetAutoDirectRouted(const std::string& key, std::string* out,
                                    size_t max_bytes, ItemStatus* status,
-                                   std::string_view route_key) {
+                                   std::string_view route_key,
+                                   ReadAttempt* attempt) {
+  if (attempt) *attempt = ReadAttempt{};
   ItemStatus unused;
   ItemStatus& outcome = status ? *status : unused;
+  outcome = ItemStatus::kBadArgument;
+  if (key.empty()) {
+    out->clear();
+    return false;
+  }
   outcome = ItemStatus::kNoRoute;
-  std::string node = RouteFor(key, RouteOp::kGet, route_key);
+  std::string node = RouteFor(key, RouteOp::kGet, route_key, attempt);
   if (node.empty()) return false;
   outcome = ItemStatus::kPeerCooling;
   uint64_t now = NowMs();
@@ -3292,12 +3508,16 @@ bool KVClient::GetAutoDirectRouted(const std::string& key, std::string* out,
   std::vector<RangeDst> dsts{RangeDst{buffer.get(), max_bytes,
                                       DestinationMemoryKind::kHost}};
   std::vector<uint64_t> value_lens;
-  const Status st = t_->RangeInto(node, keys, dsts, &value_lens)[0];
+  const std::vector<Status> sts = t_->RangeInto(node, keys, dsts, &value_lens);
+  const Status st = sts.empty() ? Status::kInvalid : sts[0];
   if (!value_lens.empty()) value_len = value_lens[0];
-  outcome = ReadItemStatus(st, value_len, max_bytes, /*exact=*/false);
+  const bool complete = !sts.empty() && (st != Status::kOk || !value_lens.empty());
+  outcome = complete ? ReadItemStatus(st, value_len, max_bytes, /*exact=*/false)
+                     : ItemStatus::kInvalid;
+  if (attempt && complete) attempt->answered = true;
   ReportPeer(node, st);
   out->clear();
-  if (st != Status::kOk || value_len > max_bytes) return false;
+  if (!complete || st != Status::kOk || value_len > max_bytes) return false;
   out->assign(buffer.get(), static_cast<size_t>(value_len));
   return true;
 }
@@ -3316,14 +3536,16 @@ bool KVClient::GetAuto(const std::string& key, void* out, size_t cap,
 bool KVClient::GetAutoDirectRouted(const std::string& key, void* out,
                                    size_t cap, size_t* out_len,
                                    ItemStatus* status,
-                                   std::string_view route_key) {
+                                   std::string_view route_key,
+                                   ReadAttempt* attempt) {
+  if (attempt) *attempt = ReadAttempt{};
   ItemStatus unused;
   ItemStatus& outcome = status ? *status : unused;
   if (out_len) *out_len = 0;
   outcome = ItemStatus::kBadArgument;
   if (key.empty()) return false;  // as PUT
   outcome = ItemStatus::kNoRoute;
-  std::string node = RouteFor(key, RouteOp::kGet, route_key);
+  std::string node = RouteFor(key, RouteOp::kGet, route_key, attempt);
   if (node.empty()) return false;
   outcome = ItemStatus::kPeerCooling;
   uint64_t now = NowMs();
@@ -3334,11 +3556,15 @@ bool KVClient::GetAutoDirectRouted(const std::string& key, void* out,
   std::vector<RangeDst> dsts{
       RangeDst{cap ? out : nullptr, cap, ClassifyDestination(out, cap)}};
   std::vector<uint64_t> value_lens;
-  const Status st = t_->RangeInto(node, keys, dsts, &value_lens)[0];
+  const std::vector<Status> sts = t_->RangeInto(node, keys, dsts, &value_lens);
+  const Status st = sts.empty() ? Status::kInvalid : sts[0];
   if (!value_lens.empty()) value_len = value_lens[0];
-  outcome = ReadItemStatus(st, value_len, cap, /*exact=*/false);
+  const bool complete = !sts.empty() && (st != Status::kOk || !value_lens.empty());
+  outcome = complete ? ReadItemStatus(st, value_len, cap, /*exact=*/false)
+                     : ItemStatus::kInvalid;
+  if (attempt && complete) attempt->answered = true;
   ReportPeer(node, st);
-  if (st == Status::kIOError) {
+  if (st == Status::kIOError || !complete) {
     return false;
   }
   if (st != Status::kOk || value_len > cap) return false;
@@ -3355,15 +3581,22 @@ bool KVClient::Exist(const std::string& key) {
 }
 
 bool KVClient::ExistDirectRouted(const std::string& key, Status* status,
-                                 std::string_view route_key) {
+                                 std::string_view route_key,
+                                 ReadAttempt* attempt) {
+  if (attempt) *attempt = ReadAttempt{};
   if (status) *status = Status::kInvalid;
-  std::string node = RouteFor(key, RouteOp::kExist, route_key);
+  if (key.empty()) return false;
+  std::string node = RouteFor(key, RouteOp::kExist, route_key, attempt);
   if (node.empty()) return false;
   uint64_t now = NowMs();
   if (!health_.Healthy(node, now)) return false;
   bool exists = false;
   const Status st = t_->Exist(node, block_key_(key), &exists);
   if (status) *status = st;
+  if (attempt) {
+    attempt->answered = true;
+    attempt->has_exist_bit = (st == Status::kOk);
+  }
   ReportPeer(node, st);
   if (st == Status::kIOError) {
     return false;
@@ -3628,17 +3861,20 @@ bool TransientReadMiss(Status st) {
 
 std::vector<bool> KVClient::BatchGetDirectRouted(
     const std::vector<KvGetItem>& items,
-    const std::function<void(size_t)>& on_hit, ItemStatus* st) {
+    const std::function<void(size_t)>& on_hit, ItemStatus* st,
+    ReadAttempt* attempts, const DrainRead* drain) {
   const size_t N = items.size();
   std::vector<char> hit(N, 0);
   if (st) std::fill(st, st + N, ItemStatus::kNoRoute);
+  if (attempts) std::fill(attempts, attempts + N, ReadAttempt{});
   if (!t_->pipelined()) {  // TCP: parallelize across items with our own threads
-    const bool drain = t_drain_pass;
+    const bool drain_pass = t_drain_pass;
     const std::string* route = t_route_to;
     RunParallel(N, BatchWorkers(N), [&](size_t i) {
-      ReadRouteScope scope(drain, route);
+      ReadRouteScope scope(drain_pass, drain ? &drain[i].addr : route);
       hit[i] = GetDirectRouted(items[i].key, items[i].out, items[i].n,
-                               st ? st + i : nullptr, items[i].route_key)
+                               st ? st + i : nullptr, items[i].route_key,
+                               attempts ? attempts + i : nullptr)
                    ? 1
                    : 0;
       if (hit[i] && on_hit) on_hit(i);
@@ -3650,11 +3886,17 @@ std::vector<bool> KVClient::BatchGetDirectRouted(
   // retry[i]: the last pass may have failed this key transiently (see below).
   std::vector<char> retry(N, 0);
   auto run_pass = [&](const std::vector<size_t>& todo) {
+    for (size_t i : todo) {
+      retry[i] = 0;
+      if (st) st[i] = ItemStatus::kNoRoute;
+      if (attempts) attempts[i] = ReadAttempt{};
+    }
     std::map<std::pair<std::string, size_t>, std::vector<size_t>> by;
     std::vector<std::string> routes = RouteReads(
         todo.size(),
-        [&](size_t j) -> const std::string& { return items[todo[j]].key; },
-        [&](size_t j) { return items[todo[j]].route_key; }, RouteOp::kGet);
+        [&](size_t i) -> const std::string& { return items[i].key; },
+        [&](size_t i) { return items[i].route_key; }, RouteOp::kGet,
+        attempts, drain, &todo);
     size_t j = 0;
     for (size_t i : todo) {
       std::string node = std::move(routes[j++]);
@@ -3695,13 +3937,18 @@ std::vector<bool> KVClient::BatchGetDirectRouted(
       std::vector<Status> sts = t_->RangeInto(node, keys, dsts, &value_lens);
       ReportPeer(node, sts);
       for (size_t m = 0; m < idx.size(); ++m) {
-        if (st) st[idx[m]] = ReadItemStatusAt(sts, value_lens, m, n, true);
+        const size_t item = idx[m];
+        if (st) st[item] = ReadItemStatusAt(sts, value_lens, m, n, true);
+        if (attempts && m < sts.size() &&
+            (sts[m] != Status::kOk || m < value_lens.size()))
+          attempts[item].answered = true;
         const Status item_st = m < sts.size() ? sts[m] : Status::kIOError;
-        retry[idx[m]] = TransientReadMiss(item_st);
+        // A missing status may be retried, but never authorizes a drain read.
+        retry[item] = TransientReadMiss(item_st);
         if (item_st == Status::kOk && m < value_lens.size() &&
             value_lens[m] == n) {
-          hit[idx[m]] = 1;
-          if (on_hit) on_hit(idx[m]);
+          hit[item] = 1;
+          if (on_hit) on_hit(item);
         }
       }
     }, node_of);
@@ -3866,19 +4113,22 @@ std::vector<bool> KVClient::BatchGetAutoImpl(const std::vector<KvGetItem>& items
 
 std::vector<bool> KVClient::BatchGetAutoDirectRouted(
     const std::vector<KvGetItem>& items, std::vector<size_t>* out_lens,
-    const std::function<void(size_t, size_t)>& on_hit, ItemStatus* st) {
+    const std::function<void(size_t, size_t)>& on_hit, ItemStatus* st,
+    ReadAttempt* attempts, const DrainRead* drain) {
   const size_t N = items.size();
   std::vector<char> hit(N, 0);
   std::vector<size_t> lens(N, 0);  // distinct indices => thread-safe writes
   if (st) std::fill(st, st + N, ItemStatus::kNoRoute);
+  if (attempts) std::fill(attempts, attempts + N, ReadAttempt{});
   if (!t_->pipelined()) {  // TCP: parallelize per item with our own threads.
-    const bool drain = t_drain_pass;
+    const bool drain_pass = t_drain_pass;
     const std::string* route = t_route_to;
     RunParallel(N, BatchWorkers(N), [&](size_t i) {
-      ReadRouteScope scope(drain, route);
+      ReadRouteScope scope(drain_pass, drain ? &drain[i].addr : route);
       size_t got = 0;
       if (GetAutoDirectRouted(items[i].key, items[i].out, items[i].n, &got,
-                              st ? st + i : nullptr, items[i].route_key)) {
+                              st ? st + i : nullptr, items[i].route_key,
+                              attempts ? attempts + i : nullptr)) {
         hit[i] = 1;
         lens[i] = got;
         if (on_hit) on_hit(i, got);
@@ -3893,11 +4143,17 @@ std::vector<bool> KVClient::BatchGetAutoDirectRouted(
   // The same bounded retry of transient misses as BatchGet.
   std::vector<char> retry(N, 0);
   auto run_pass = [&](const std::vector<size_t>& todo) {
+  for (size_t i : todo) {
+    retry[i] = 0;
+    if (st) st[i] = ItemStatus::kNoRoute;
+    if (attempts) attempts[i] = ReadAttempt{};
+  }
   std::map<std::pair<std::string, size_t>, std::vector<size_t>> by;
   std::vector<std::string> routes = RouteReads(
       todo.size(),
-      [&](size_t j) -> const std::string& { return items[todo[j]].key; },
-      [&](size_t j) { return items[todo[j]].route_key; }, RouteOp::kGet);
+      [&](size_t i) -> const std::string& { return items[i].key; },
+      [&](size_t i) { return items[i].route_key; }, RouteOp::kGet,
+      attempts, drain, &todo);
   size_t j = 0;
   for (size_t i : todo) {
     std::string node = std::move(routes[j++]);
@@ -3935,15 +4191,19 @@ std::vector<bool> KVClient::BatchGetAutoDirectRouted(
     std::vector<Status> sts = t_->RangeInto(node, keys, dsts, &value_lens);
     ReportPeer(node, sts);
     for (size_t m = 0; m < idx.size(); ++m) {
-      if (st) st[idx[m]] = ReadItemStatusAt(sts, value_lens, m, cap, false);
+      const size_t item = idx[m];
+      if (st) st[item] = ReadItemStatusAt(sts, value_lens, m, cap, false);
+      if (attempts && m < sts.size() &&
+          (sts[m] != Status::kOk || m < value_lens.size()))
+        attempts[item].answered = true;
       const Status item_st = m < sts.size() ? sts[m] : Status::kIOError;
-      retry[idx[m]] = TransientReadMiss(item_st);
+      retry[item] = TransientReadMiss(item_st);
       if (item_st != Status::kOk || m >= value_lens.size() ||
           value_lens[m] > cap)
         continue;
-      lens[idx[m]] = static_cast<size_t>(value_lens[m]);
-      hit[idx[m]] = 1;
-      if (on_hit) on_hit(idx[m], lens[idx[m]]);
+      lens[item] = static_cast<size_t>(value_lens[m]);
+      hit[item] = 1;
+      if (on_hit) on_hit(item, lens[item]);
     }
   }, node_of);
   };
@@ -5133,7 +5393,10 @@ std::vector<Status> KVClient::ExistBatchOnNode(
       no_exist_batch_until_[node] = NowMs() + kRecheckMs;
       return {};
     }
-    if (st == Status::kOk && out.size() != n) st = Status::kIOError;
+    // Only a per-key byte in a successful op 27 reply can confirm absence.
+    // A request-level kNotFound is malformed, just like a short reply.
+    if (st == Status::kNotFound || (st == Status::kOk && out.size() != n))
+      st = Status::kIOError;
     for (size_t i = 0; i < n; ++i) {
       Status key_st = st;
       if (st == Status::kOk) {
@@ -5173,8 +5436,14 @@ std::vector<Status> KVClient::ExistManySharded(const std::string& node,
     const std::vector<Status> r =
         t_->ExistMany(node, sub, &ex, dev ? &devs[s] : nullptr);
     for (size_t m = 0; m < idx.size(); ++m) {
-      if (m < r.size()) sts[idx[m]] = r[m];
-      if (m < ex.size()) (*exists)[idx[m]] = ex[m];
+      if (m < r.size()) {
+        if (r[m] == Status::kOk && m >= ex.size()) {
+          sts[idx[m]] = Status::kInvalid;
+        } else {
+          sts[idx[m]] = r[m];
+          if (m < ex.size()) (*exists)[idx[m]] = ex[m];
+        }
+      }
     }
   }, [&](size_t s) -> const std::string& { return shards[s].first; });
   if (dev) {
@@ -5190,22 +5459,30 @@ std::vector<Status> KVClient::ExistManySharded(const std::string& node,
 
 std::vector<bool> KVClient::BatchExistDirectRouted(
     const std::vector<std::string>& keys, std::vector<Status>* statuses,
-    const KvRouteKeys* route_keys) {
+    const KvRouteKeys* route_keys, ReadAttempt* attempts,
+    const DrainRead* drain) {
   const size_t N = keys.size();
   std::vector<char> e(N, 0);
   std::vector<Status> raw(N, Status::kInvalid);
+  if (attempts) std::fill(attempts, attempts + N, ReadAttempt{});
   const bool pernode_on = PernodeOn();
   std::chrono::steady_clock::time_point call_t0;
   if (pernode_on) call_t0 = std::chrono::steady_clock::now();
+  std::vector<std::string> routes = RouteReads(
+      N, [&](size_t i) -> const std::string& { return keys[i]; },
+      [&](size_t i) { return RouteKeyAt(route_keys, i); }, RouteOp::kExist,
+      attempts, drain);
   if (!t_->pipelined()) {
     // TCP: one kExistBatch exchange per node, the nodes in parallel; keys of
     // a node without the op are probed one by one on our own threads.
     std::map<std::string, std::vector<size_t>> by_node;
-    std::vector<std::string> routes = RouteReads(
-        N, [&](size_t i) -> const std::string& { return keys[i]; },
-        [&](size_t i) { return RouteKeyAt(route_keys, i); }, RouteOp::kExist);
-    for (size_t i = 0; i < N; ++i)
+    for (size_t i = 0; i < N; ++i) {
+      if (keys[i].empty()) {
+        if (attempts) attempts[i] = ReadAttempt{};
+        continue;
+      }
       if (!routes[i].empty()) by_node[routes[i]].push_back(i);
+    }
     std::vector<std::pair<std::string, std::vector<size_t>>> groups(
         by_node.begin(), by_node.end());
     std::vector<char> per_key(groups.size(), 0);
@@ -5224,8 +5501,17 @@ std::vector<bool> KVClient::BatchExistDirectRouted(
       }
       ReportPeer(node, sts);
       for (size_t m = 0; m < idx.size(); ++m) {
-        raw[idx[m]] = sts[m];
-        e[idx[m]] = ex[m];
+        const size_t item = idx[m];
+        if (m >= sts.size() || (sts[m] == Status::kOk && m >= ex.size())) {
+          raw[item] = Status::kInvalid;
+          continue;
+        }
+        raw[item] = sts[m];
+        e[item] = m < ex.size() ? ex[m] : 0;
+        if (attempts) {
+          attempts[item].answered = true;
+          attempts[item].has_exist_bit = (sts[m] == Status::kOk);
+        }
       }
     });
     // The node's health was asked once, above: asking again per key would
@@ -5241,6 +5527,10 @@ std::vector<bool> KVClient::BatchExistDirectRouted(
       raw[i] = t_->Exist(routes[i], block_key_(keys[i]), &exists);
       ReportPeer(routes[i], raw[i]);
       e[i] = raw[i] == Status::kOk && exists ? 1 : 0;
+      if (attempts) {
+        attempts[i].answered = true;
+        attempts[i].has_exist_bit = (raw[i] == Status::kOk);
+      }
     });
     if (statuses) *statuses = std::move(raw);
     return std::vector<bool>(e.begin(), e.end());
@@ -5259,10 +5549,15 @@ std::vector<bool> KVClient::BatchExistDirectRouted(
   std::unique_ptr<PernodeStat> unrouted;
   if (pernode_on) unrouted = std::make_unique<PernodeStat>();
   std::map<std::string, std::vector<size_t>> by_node;
-  std::vector<std::string> routes = RouteReads(
-      N, [&](size_t i) -> const std::string& { return keys[i]; },
-      [&](size_t i) { return RouteKeyAt(route_keys, i); }, RouteOp::kExist);
   for (size_t i = 0; i < N; ++i) {
+    if (keys[i].empty()) {
+      if (attempts) attempts[i] = ReadAttempt{};
+      if (pernode_on)
+        RecordPernodeNonIssued(unrouted.get(),
+                               PernodeNonIssuedReason::kInvalidInput, 1,
+                               keys[i]);
+      continue;
+    }
     std::string node = std::move(routes[i]);
     if (node.empty()) {
       if (pernode_on)
@@ -5345,12 +5640,18 @@ std::vector<bool> KVClient::BatchExistDirectRouted(
     }
     ReportPeer(node, sts);
     for (size_t m = 0; m < idx.size(); ++m) {
-      if (m < sts.size()) raw[idx[m]] = sts[m];
-      e[idx[m]] =
-          (m < sts.size() && sts[m] == Status::kOk &&
-           m < ex.size() && ex[m])
-              ? 1
-              : 0;
+      const size_t item = idx[m];
+      if (m >= sts.size() || (sts[m] == Status::kOk && m >= ex.size())) {
+        raw[item] = Status::kInvalid;
+        continue;
+      }
+      raw[item] = sts[m];
+      const bool valid_ok = sts[m] == Status::kOk;
+      e[item] = (valid_ok && ex[m]) ? 1 : 0;
+      if (attempts) {
+        attempts[item].answered = true;
+        attempts[item].has_exist_bit = valid_ok;
+      }
     }
   });
   if (pernode_on) {
@@ -5982,13 +6283,14 @@ std::vector<bool> KVClient::BatchGetAutoSgImpl(
   return RecordBatch(OpMetrics::kGet, t0, std::move(res), bytes);
 }
 
-std::vector<bool> KVClient::BatchGetAutoSgDirectRouted(const std::vector<KvGetItemSg>& items,
-                                                 std::vector<size_t>* out_lens,
-                                                 ItemStatus* st) {
+std::vector<bool> KVClient::BatchGetAutoSgDirectRouted(
+    const std::vector<KvGetItemSg>& items, std::vector<size_t>* out_lens,
+    ItemStatus* st, ReadAttempt* attempts, const DrainRead* drain) {
   const size_t N = items.size();
   std::vector<char> hit(N, 0);
   std::vector<size_t> lens(N, 0);  // distinct indices => thread-safe writes
   if (st) std::fill(st, st + N, ItemStatus::kNoRoute);
+  if (attempts) std::fill(attempts, attempts + N, ReadAttempt{});
 
   // Per-node (ip:port) GET timing (DFKV_CLIENT_PERNODE_STATS=1, off by default):
   // accumulate keys/bytes/time by target server across all passes, emit one line
@@ -6023,11 +6325,17 @@ std::vector<bool> KVClient::BatchGetAutoSgDirectRouted(const std::vector<KvGetIt
   // so the existing RangeInto windowing/pipelining applies unchanged.
   std::vector<char> retry(N, 0);  // see BatchGetDirect
   auto run_pass = [&](const std::vector<size_t>& todo) {
+    for (size_t i : todo) {
+      retry[i] = 0;
+      if (st) st[i] = ItemStatus::kNoRoute;
+      if (attempts) attempts[i] = ReadAttempt{};
+    }
     std::map<std::pair<std::string, size_t>, std::vector<size_t>> by;
     std::vector<std::string> routes = RouteReads(
         todo.size(),
-        [&](size_t j) -> const std::string& { return items[todo[j]].key; },
-        [&](size_t j) { return items[todo[j]].route_key; }, RouteOp::kGet);
+        [&](size_t i) -> const std::string& { return items[i].key; },
+        [&](size_t i) { return items[i].route_key; }, RouteOp::kGet,
+        attempts, drain, &todo);
     size_t j = 0;
     for (size_t i : todo) {
       std::string node = std::move(routes[j++]);
@@ -6156,14 +6464,18 @@ std::vector<bool> KVClient::BatchGetAutoSgDirectRouted(const std::vector<KvGetIt
       }
       ReportPeer(node, sts);
       for (size_t m = 0; m < idx.size(); ++m) {
+        const size_t item = idx[m];
         const size_t cap = groups[g].first.second;
-        if (st) st[idx[m]] = ReadItemStatusAt(sts, value_lens, m, cap, false);
-        retry[idx[m]] = m < sts.size() && TransientReadMiss(sts[m]);
+        if (st) st[item] = ReadItemStatusAt(sts, value_lens, m, cap, false);
+        if (attempts && m < sts.size() &&
+            (sts[m] != Status::kOk || m < value_lens.size()))
+          attempts[item].answered = true;
+        retry[item] = m < sts.size() && TransientReadMiss(sts[m]);
         if (m >= sts.size() || sts[m] != Status::kOk ||
             m >= value_lens.size() || value_lens[m] > cap)
           continue;
-        lens[idx[m]] = value_lens[m];
-        hit[idx[m]] = 1;
+        lens[item] = value_lens[m];
+        hit[item] = 1;
       }
     }, node_of);
     if (pernode_on) {

@@ -355,13 +355,35 @@ class KVClient {
   // substitute (§3.2 of docs/design/ring-unavailable-owner.md). "" for a
   // write refused because DFKV_RING_REROUTE_KEYS keys are tracked.
   enum class RouteOp { kGet, kExist, kPut, kRetainSet, kRetainRefresh };
+  enum class ReadOrigin : uint8_t {
+    kUnknown = 0,
+    kWriteOwner = 1,
+    kSubstitute = 2,
+  };
+  struct ReadAttempt {
+    ReadOrigin origin = ReadOrigin::kUnknown;
+    bool answered = false;
+    bool has_exist_bit = false;
+    std::string owner_id;
+    std::string owner_addr;
+  };
+  // One entry per item in the compact drain batch. Keep the original index
+  // for result publication and the approved address for every retry.
+  struct DrainRead {
+    size_t index;
+    std::string addr;
+  };
   std::string RouteFor(const std::string& key, RouteOp op,
-                       std::string_view route_key = {});
-  // RouteFor for every key of a batch read (kGet or kExist), key_of(j) for
-  // j < n, with the substitute-read checks of revision 11 asked together.
+                       std::string_view route_key = {},
+                       ReadAttempt* attempt = nullptr);
+  // Resolve the current pass, batching substitute-read checks. When todo is
+  // supplied, slot j of the result corresponds to batch item (*todo)[j].
+  // Drain reads already have a fixed target and bypass normal routing.
   std::vector<std::string> RouteReads(
       size_t n, const std::function<const std::string&(size_t)>& key_of,
-      const std::function<std::string_view(size_t)>& route_key_of, RouteOp op);
+      const std::function<std::string_view(size_t)>& route_key_of, RouteOp op,
+      ReadAttempt* attempts, const DrainRead* drain,
+      const std::vector<size_t>* todo = nullptr);
   // RouteFor without revision 11's check; a substitute read that needs it
   // is reported in *check_owner (when not null). A RETAIN SET on another
   // episode's copy is then not tracked: *set_episode (when not null) gets
@@ -369,7 +391,8 @@ class KVClient {
   std::string RouteForUnchecked(const std::string& key, RouteOp op,
                                 std::string* check_owner,
                                 uint64_t* set_episode,
-                                std::string_view route_key = {});
+                                std::string_view route_key = {},
+                                ReadAttempt* attempt = nullptr);
   uint64_t NowMs() const;
   void ProbeLoop();
   // Swap in a freshly-built ring under ring_mu_ and log the membership delta
@@ -434,27 +457,42 @@ class KVClient {
                  ItemStatus* status = nullptr,
                  std::string_view route_key = {});
   bool GetDirectRouted(const std::string& key, void* out, size_t n,
-                       ItemStatus* status, std::string_view route_key = {});
+                       ItemStatus* status, std::string_view route_key = {},
+                       ReadAttempt* attempt = nullptr);
   bool GetAutoDirect(const std::string& key, std::string* out,
                      size_t max_bytes, std::string_view route_key = {});
   bool GetAutoDirectRouted(const std::string& key, std::string* out,
                            size_t max_bytes, ItemStatus* status,
-                           std::string_view route_key = {});
+                           std::string_view route_key = {},
+                           ReadAttempt* attempt = nullptr);
   bool GetAutoDirect(const std::string& key, void* out, size_t cap,
                      size_t* out_len, ItemStatus* status = nullptr,
                      std::string_view route_key = {});
   bool GetAutoDirectRouted(const std::string& key, void* out, size_t cap,
                            size_t* out_len, ItemStatus* status,
-                           std::string_view route_key = {});
+                           std::string_view route_key = {},
+                           ReadAttempt* attempt = nullptr);
   bool ExistDirect(const std::string& key, Status* status,
                    std::string_view route_key = {});
   bool ExistDirectRouted(const std::string& key, Status* status,
-                         std::string_view route_key = {});
+                         std::string_view route_key = {},
+                         ReadAttempt* attempt = nullptr);
   bool RemoveDirect(const std::string& key,
                     std::string_view route_key = {});
   bool RemoveDirectRouted(const std::string& key,
                           std::string_view route_key = {});
   void CountDrainRead(bool hit);
+  static bool IsOwnerGetMiss(ItemStatus status, const ReadAttempt& attempt);
+  static bool IsOwnerExistMiss(bool hit, Status status,
+                               const ReadAttempt& attempt);
+  bool ApproveDrainTarget(const std::string& key, std::string_view route_key,
+                          const ReadAttempt& attempt,
+                          std::string* drainer_addr) const;
+  template <typename Item>
+  std::vector<DrainRead> PlanDrainGets(const std::vector<Item>& items,
+                                       const std::vector<bool>& hit,
+                                       const ItemStatus* st,
+                                       const ReadAttempt* attempts) const;
   void InvalidateRendezvous(const BlockKey& key);
   DestinationMemoryKind ClassifyDestination(const void* destination,
                                              size_t size) const;
@@ -471,20 +509,23 @@ class KVClient {
       ItemStatus* status = nullptr);
   std::vector<bool> BatchGetDirectRouted(
       const std::vector<KvGetItem>& items,
-      const std::function<void(size_t)>& on_hit, ItemStatus* status);
+      const std::function<void(size_t)>& on_hit, ItemStatus* status,
+      ReadAttempt* attempts = nullptr, const DrainRead* drain = nullptr);
   std::vector<bool> BatchGetAutoDirect(
       const std::vector<KvGetItem>& items, std::vector<size_t>* out_lens,
       const std::function<void(size_t, size_t)>& on_hit = nullptr,
       ItemStatus* status = nullptr);
   std::vector<bool> BatchGetAutoDirectRouted(
       const std::vector<KvGetItem>& items, std::vector<size_t>* out_lens,
-      const std::function<void(size_t, size_t)>& on_hit, ItemStatus* status);
+      const std::function<void(size_t, size_t)>& on_hit, ItemStatus* status,
+      ReadAttempt* attempts = nullptr, const DrainRead* drain = nullptr);
   std::vector<bool> BatchGetAutoSgDirect(const std::vector<KvGetItemSg>& items,
                                          std::vector<size_t>* out_lens,
                                          ItemStatus* status = nullptr);
   std::vector<bool> BatchGetAutoSgDirectRouted(
       const std::vector<KvGetItemSg>& items, std::vector<size_t>* out_lens,
-      ItemStatus* status);
+      ItemStatus* status, ReadAttempt* attempts = nullptr,
+      const DrainRead* drain = nullptr);
   std::vector<bool> BatchExistDirect(
       const std::vector<std::string>& keys, std::vector<Status>* statuses,
       const KvRouteKeys* route_keys = nullptr);
@@ -494,7 +535,8 @@ class KVClient {
                                        std::string* dev);
   std::vector<bool> BatchExistDirectRouted(
       const std::vector<std::string>& keys, std::vector<Status>* statuses,
-      const KvRouteKeys* route_keys = nullptr);
+      const KvRouteKeys* route_keys = nullptr,
+      ReadAttempt* attempts = nullptr, const DrainRead* drain = nullptr);
   // Existence of `keys` (one tenant) on `node` with kExistBatch, one request
   // per kExistBatchMaxKeys keys; `exists` and the returned statuses are per
   // key, as from Transport::ExistMany. Empty when the node lacks the op: it is
@@ -666,7 +708,8 @@ class KVClient {
   // not found by their owner.
   std::map<std::string, std::vector<size_t>> PlanReadBack(
       const std::vector<std::string>& keys,
-      const KvRouteKeys* route_keys = nullptr);
+      const KvRouteKeys* route_keys = nullptr,
+      const std::vector<ReadAttempt>* attempts = nullptr);
   // A read-back candidate: keys[i], its owner O, its previous owner (or the
   // substitute a read would go to), the nodes asked, and why it is refused
   // (-1: not refused; kRbRefusals: dropped without counting).
