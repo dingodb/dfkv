@@ -40,9 +40,11 @@ class NodesTransport final : public Transport {
 
   std::mutex mu;
   std::map<std::string, std::map<Key, std::string>> store;
-  std::map<std::string, int> reads, removes, writes;
+  std::map<std::string, int> reads, removes, writes, removed_within_queries;
   std::set<std::string> down;             // every op fails
   std::set<std::string> failing_removes;  // REMOVEs fail, the rest serves
+  std::function<void(const std::string&)> before_range;
+  std::function<void(const std::string&)> before_exist;
 
   static Key K(const BlockKey& key) { return {key.digest_hi, key.digest_lo}; }
 
@@ -59,6 +61,7 @@ class NodesTransport final : public Transport {
   Status Range(const std::string& node, const BlockKey& key, uint64_t offset,
                uint64_t length, std::string* out,
                uint64_t* value_len) override {
+    if (before_range) before_range(node);
     std::lock_guard<std::mutex> lk(mu);
     ++reads[node];
     if (down.count(node)) return Status::kIOError;
@@ -82,10 +85,19 @@ class NodesTransport final : public Transport {
   }
   Status Exist(const std::string& node, const BlockKey& key,
                bool* exist) override {
+    if (before_exist) before_exist(node);
     std::lock_guard<std::mutex> lk(mu);
     ++reads[node];
     if (down.count(node)) return Status::kIOError;
     *exist = store[node].count(K(key)) != 0;
+    return Status::kOk;
+  }
+  Status RemovedWithin(const std::string& node, uint64_t, uint64_t count,
+                       const std::string&, std::string* out) override {
+    std::lock_guard<std::mutex> lk(mu);
+    ++removed_within_queries[node];
+    out->assign(4 + count, '\0');
+    net::PutU32(&(*out)[0], 3600000);
     return Status::kOk;
   }
   Status Remove(const std::string& node, const BlockKey& key) override {
@@ -702,6 +714,118 @@ TEST_P(CooldownReroute, ACloseMidEpisodeLeavesNoTrackedKey) {
   }
   for (const auto& key : keys)
     EXPECT_FALSE(t.Holds(Addr(Successors(key, kIds)[1]), K(key))) << key;
+}
+
+TEST_P(CooldownReroute, DrainRejectsSubstituteMiss) {
+  enum Scenario { kStable, kCloseGate, kExpire };
+  for (auto scenario : {kStable, kCloseGate, kExpire}) {
+    for (bool batch : {false, true}) {
+      SCOPED_TRACE(scenario);
+      SCOPED_TRACE(batch);
+      Env env(scenario == kExpire ? "400" : "60000");
+      NodesTransport nodes(GetParam());
+      auto c = OpenClient(&nodes, View(kIds));
+      const auto key = KeysOwnedBy("a", 1, "review-drain-")[0];
+      const auto chain = Successors(key, kIds);
+      const auto owner = chain.at(1), sub = chain.at(2);
+      ASSERT_TRUE(c->Put(key, "old!", 4));
+      c->SetMembers(View(kIds, {"a"}));
+      ASSERT_EQ(c->OwnerOf(key), Addr(owner));
+      ASSERT_TRUE(c->Put(key, "new!", 4));
+      Cool(c.get(), &nodes, owner, {"b", "c", "d", "e", "f"});
+      ASSERT_EQ(Metric(*c, "dfkv_client_registry_gate_open"), "1");
+      nodes.reads.clear();
+      nodes.before_range = [&](const std::string& node) {
+        if (node != Addr(sub)) return;
+        if (scenario == kCloseGate) {
+          MemberInfo old{"old-reader", "0.0.0.0", 0, 0};
+          old.info = "connector=sglang";
+          c->OnRegistry(true, {MarkedClient("self", 1000), old});
+        }
+        if (scenario == kExpire)
+          std::this_thread::sleep_for(std::chrono::milliseconds(480));
+      };
+      std::string out(4, '?');
+      std::vector<ItemStatus> st;
+      const bool hit =
+          batch ? bool(c->BatchGet({{key, out.data(), 4, {}}}, &st).at(0))
+                : c->Get(key, out.data(), 4);
+      nodes.before_range = {};
+      if (scenario == kCloseGate) {
+        EXPECT_EQ(Metric(*c, "dfkv_client_registry_gate_open"), "0");
+      }
+      ASSERT_EQ(nodes.reads[Addr(sub)], 1);
+      ASSERT_EQ(nodes.reads[Addr(owner)], 0);
+      EXPECT_EQ(nodes.reads[Addr("a")], 0);
+      EXPECT_FALSE(hit);
+      if (batch) {
+        EXPECT_EQ(st.at(0), ItemStatus::kNotFound);
+      }
+    }
+  }
+}
+
+TEST_P(CooldownReroute, DrainAndReadBackRejectSubstituteMiss) {
+  ScopedEnv readback("DFKV_RING_READBACK_MS", "60000");
+  for (bool expire : {false, true}) {
+    for (bool exist_op : {false, true}) {
+      SCOPED_TRACE(expire);
+      SCOPED_TRACE(exist_op);
+      Env env(expire ? "400" : "60000");
+      NodesTransport nodes(GetParam());
+      auto c = std::make_unique<KVClient>(
+          std::vector<std::pair<std::string, std::string>>{}, kNs, &nodes);
+      c->SetMembers(View(kIds));
+      c->UseRegistryGateForTest(1000);
+      MemberInfo marked{"self", "0.0.0.0", 0, 0};
+      marked.info =
+          "connector=x,dfkv-remove-fanout=1;poll_ms=1000;readback=1";
+      c->OnRegistry(true, {marked});
+
+      const auto key = KeysOwnedBy("a", 1, "rb-reroute-drain-")[0];
+      const auto chain = Successors(key, kIds);
+      const auto owner = chain.at(1), sub = chain.at(2);
+      ASSERT_TRUE(c->Put(key, "old!", 4));
+      // Draining "a" also opens a Stage B held-ring window with "a" as prev.
+      c->SetMembers(View(kIds, {"a"}));
+      ASSERT_EQ(c->OwnerOf(key), Addr(owner));
+      ASSERT_TRUE(c->Put(key, "new!", 4));
+      Cool(c.get(), &nodes, owner, {"b", "c", "d", "e", "f"});
+      ASSERT_EQ(Metric(*c, "dfkv_client_registry_gate_open"), "1");
+      nodes.reads.clear();
+
+      auto hook = [&](const std::string& node) {
+        if (node == Addr(sub) && expire)
+          std::this_thread::sleep_for(std::chrono::milliseconds(480));
+      };
+      nodes.before_range = hook;
+      nodes.before_exist = hook;
+      bool hit = false;
+      if (exist_op) {
+        hit = GetParam() ? bool(c->BatchExist({key}).at(0)) : c->Exist(key);
+      } else {
+        std::string out(4, '?');
+        std::vector<ItemStatus> st;
+        hit = GetParam()
+                  ? bool(c->BatchGet({{key, out.data(), 4, {}}}, &st).at(0))
+                  : c->Get(key, out.data(), 4);
+        if (GetParam()) {
+          EXPECT_EQ(st.at(0), ItemStatus::kNotFound);
+        }
+      }
+      nodes.before_range = {};
+      nodes.before_exist = {};
+      EXPECT_FALSE(hit);
+      EXPECT_EQ(nodes.reads[Addr(sub)], 1);
+      EXPECT_EQ(nodes.reads[Addr(owner)], 0);
+      // Neither drain fallback nor Stage B read-back may read "a".
+      EXPECT_EQ(nodes.reads[Addr("a")], 0);
+      EXPECT_EQ(Metric(*c, "dfkv_client_readback_reads_total{result=\"hit\"}"),
+                "0");
+      EXPECT_EQ(Metric(*c, "dfkv_client_readback_reads_total{result=\"miss\"}"),
+                "0");
+    }
+  }
 }
 
 // Through MDS discovery: the poller reads the registry, and this client's
