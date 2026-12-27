@@ -123,5 +123,85 @@ TEST(TransportValidation, TcpRangeIntoRejectsNullNonEmptyBufferWithoutDialing) {
   EXPECT_EQ(sts[0], Status::kInvalid);
 }
 
+class LookupTrackingTransport final : public Transport {
+ public:
+  size_t range_calls = 0;
+  size_t lookup_calls = 0;
+
+  Status Cache(const std::string&, const BlockKey&, const void*,
+               size_t) override {
+    return Status::kOk;
+  }
+  Status Range(const std::string&, const BlockKey&, uint64_t, uint64_t length,
+               std::string* out, uint64_t* value_len) override {
+    ++range_calls;
+    if (!out) return Status::kInvalid;
+    out->assign(static_cast<size_t>(length), 'r');
+    if (value_len) *value_len = 4096;
+    return Status::kOk;
+  }
+  Status Lookup(const std::string&, const BlockKey& key,
+                uint64_t* value_len) override {
+    ++lookup_calls;
+    switch (key.digest_hi) {
+      case 1:  // existing 4096B key
+        *value_len = 4096;
+        return Status::kOk;
+      case 2:  // absent key
+        *value_len = 0;
+        return Status::kNotFound;
+      case 3:  // refusal carrying bogus length: must NOT be trusted as stored
+        *value_len = 9999;
+        return Status::kInvalid;
+      default:  // transport / store I/O error
+        *value_len = 8888;
+        return Status::kIOError;
+    }
+  }
+  Status Exist(const std::string&, const BlockKey&, bool* exist) override {
+    if (exist) *exist = false;
+    return Status::kOk;
+  }
+};
+
+TEST(TransportValidation,
+     BaseRangeIntoUsesLookupForZeroCapacityAndDropsRefusalLength) {
+  LookupTrackingTransport transport;
+  char sentinel[8] = {'?', '?', '?', '?', '?', '?', '?', '?'};
+  std::vector<uint64_t> value_lens;
+
+  // Host-only + zero-capacity device-tagged destinations: all zero-capacity
+  // items must use Lookup (never Range), and refusal/error lengths are dropped.
+  const std::vector<BlockKey> keys{{1, 0}, {2, 0}, {3, 0}, {4, 0}};
+  const std::vector<RangeDst> zero_dsts{
+      {sentinel, 0, DestinationMemoryKind::kHost},
+      {nullptr, 0, DestinationMemoryKind::kHost},
+      {sentinel, 0, DestinationMemoryKind::kDevice},
+      {sentinel, 0, DestinationMemoryKind::kHost},
+  };
+  EXPECT_EQ(transport.RangeInto("node", keys, zero_dsts, &value_lens),
+            (std::vector<Status>{Status::kOk, Status::kNotFound,
+                                 Status::kInvalid, Status::kIOError}));
+  EXPECT_EQ(value_lens, (std::vector<uint64_t>{4096u, 0u, 0u, 0u}));
+  EXPECT_EQ(transport.range_calls, 0u);
+  EXPECT_EQ(transport.lookup_calls, 4u);
+
+  // Mixed staged-device batch where a non-empty device item fails publication:
+  // the zero-capacity device/host items must keep their Lookup outcomes.
+  char fake_dev[8] = {};
+  const std::vector<BlockKey> mixed_keys{{1, 0}, {1, 0}, {3, 0}};
+  const std::vector<RangeDst> mixed_dsts{
+      {fake_dev, sizeof(fake_dev), DestinationMemoryKind::kDevice},
+      {sentinel, 0, DestinationMemoryKind::kDevice},
+      {sentinel, 0, DestinationMemoryKind::kHost},
+  };
+  EXPECT_EQ(transport.RangeInto("node", mixed_keys, mixed_dsts, &value_lens),
+            (std::vector<Status>{Status::kInvalid, Status::kOk,
+                                 Status::kInvalid}));
+  EXPECT_EQ(value_lens, (std::vector<uint64_t>{0u, 4096u, 0u}));
+  EXPECT_EQ(transport.range_calls, 1u);
+  EXPECT_EQ(transport.lookup_calls, 6u);
+}
+
 }  // namespace
 }  // namespace dfkv

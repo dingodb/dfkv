@@ -6,6 +6,7 @@
 #include "cache/lse_format.h"
 #include "cache/lse_io.h"
 #include "../support/failing_lse_io.h"
+#include "client/dfkv_c_api.h"
 #include "client/key_map.h"
 #include "transport/tcp_transport.h"
 #include "transport/transport.h"
@@ -3620,6 +3621,74 @@ TEST(RamTierWiring,
 }
 
 }  // namespace
+
+TEST(RamTierWiring, ZeroCapacityReadsObserveRamTierAndRemoval) {
+  ScopedBenchEnv rdma("DFKV_RDMA", "0");
+  ScopedBenchEnv dedup("DFKV_CLIENT_NODE_DEDUP", "0");
+  ScopedBenchEnv retries("DFKV_GET_MISS_RETRIES", "0");
+  ScopedBenchEnv max_conns("DFKV_TCP_POOL_MAX_CONNS", "1");
+  ScopedBenchEnv ram("DFKV_RAM_TIER", nullptr);
+
+  // WatermarkNode installs a RAM-ACK write-back tier and holds the flush
+  // before the disk write. Both TCP reads must see the RAM-only value.
+  WatermarkNode node("zero_cap_ram", /*wait_ms=*/0);
+  ASSERT_EQ(node.server->Start(0), Status::kOk);
+  const std::string members =
+      "n=127.0.0.1:" + std::to_string(node.server->port());
+  const std::string ns = "test/model/page=64";
+  dfkv_client_options_v2 opt{};
+  opt.struct_size = sizeof(opt);
+  opt.abi_version = DFKV_CLIENT_ABI_VERSION_V2;
+  opt.members = members.c_str();
+  opt.key_namespace = ns.data();
+  opt.key_namespace_len = ns.size();
+  std::unique_ptr<void, decltype(&dfkv_close)> client(dfkv_open_v2(&opt),
+                                                      &dfkv_close);
+  ASSERT_NE(client, nullptr);
+
+  const std::string key = "ram_resident_key";
+  const BlockKey block = ToBlockKey(ns, key);
+  const std::string value(4096, 'R');
+  ASSERT_EQ(dfkv_put(client.get(), key.data(), key.size(), value.data(),
+                     value.size()),
+            0);
+  ASSERT_TRUE(node.barrier.AwaitEntry());
+  size_t stored = 0;
+  bool dirty = false;
+  ASSERT_TRUE(node.server->ram_tier()->Lookup(block, &stored, &dirty));
+  ASSERT_TRUE(dirty);
+  ASSERT_EQ(stored, value.size());
+  ASSERT_FALSE(KvNodeServerWiringTestPeer::DiskCached(*node.server, block));
+
+  auto read = [&](uint64_t cap, uint8_t expected) {
+    SCOPED_TRACE(testing::Message() << "cap=" << cap << " expected="
+                                    << static_cast<int>(expected));
+    const void* kptr = key.data();
+    const uint64_t klen = key.size();
+    std::string buf(value.size(), '?');
+    void* ptr = buf.data();
+    int hit = -1;
+    uint64_t out_len = 999;
+    uint8_t st = 255;
+    ASSERT_EQ(dfkv_batch_get_auto_st(client.get(), &kptr, &klen, &ptr, &cap, 1,
+                                     &hit, &out_len, &st),
+              0);
+    EXPECT_EQ(st, expected);
+    const bool found = expected == DFKV_ST_OK;
+    EXPECT_EQ(hit, found ? 1 : 0);
+    EXPECT_EQ(out_len, found ? value.size() : 0u);
+    EXPECT_EQ(buf, found ? value : std::string(value.size(), '?'));
+  };
+  read(0, DFKV_ST_LENGTH_MISMATCH);
+  read(value.size(), DFKV_ST_OK);
+  EXPECT_EQ(node.disk_calls.load(), 0u);
+
+  node.barrier.Open();
+  ASSERT_TRUE(KvNodeServerWiringTestPeer::Drain(*node.server));
+  ASSERT_TRUE(KvNodeServerWiringTestPeer::DiskCached(*node.server, block));
+  ASSERT_EQ(dfkv_remove(client.get(), key.data(), key.size()), 1);
+  read(0, DFKV_ST_NOT_FOUND);
+}
 
 // A Remove paused in its disk phase must not let a same-key RAM-ACK PUT
 // publish to RAM and reach disk in between: afterwards RAM and disk agree.

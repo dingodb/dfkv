@@ -1,6 +1,7 @@
 // KVClient end-to-end over real TCP loopback cache nodes. Exercises raw-value
 // Put/Get/Exist, immediate visibility, namespace isolation, and two-node
 // consistent-hash cross-node reads.
+#include "client/dfkv_c_api.h"
 #include "client/kv_client.h"
 #include "cache/kv_node_server.h"
 #include "client/key_map.h"
@@ -9,7 +10,9 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -147,6 +150,22 @@ TEST_F(KVClientTest, ExactMismatchReportsTheStoredLengthAndCopiesNothing) {
       EXPECT_EQ(st[0], Status::kOk) << stored;
       EXPECT_EQ(lens, std::vector<uint64_t>{stored});
       EXPECT_EQ(out, sentinel) << stored;
+      // Zero-capacity reads (exact or variable-size, valid pointer or nullptr)
+      // report the authoritative stored length and write nothing.
+      for (bool exact : {true, false}) {
+        for (void* dst_ptr : {static_cast<void*>(&out[0]),
+                              static_cast<void*>(nullptr)}) {
+          std::vector<uint64_t> zero_lens;
+          const auto zst = t->RangeInto(
+              addr, {key},
+              {RangeDst{dst_ptr, 0, DestinationMemoryKind::kHost, exact}},
+              &zero_lens);
+          ASSERT_EQ(zst.size(), 1u);
+          EXPECT_EQ(zst[0], Status::kOk) << stored;
+          EXPECT_EQ(zero_lens, std::vector<uint64_t>{stored});
+          EXPECT_EQ(out, sentinel) << stored;
+        }
+      }
       // Without exact the same reads still deliver bytes.
       std::vector<uint64_t> loose;
       t->RangeInto(addr, {key}, {RangeDst{&out[0], out.size()}}, &loose);
@@ -560,4 +579,265 @@ TEST(KVClientRing, EveryMemberOfALargeRingGetsASettleKey) {
   EXPECT_EQ(covered.size(), 65u);
   EXPECT_TRUE(KVClient(std::vector<std::pair<std::string, std::string>>{},
                        "test/model").OwnerOf("k").empty());
+}
+
+namespace {
+
+class ScopedEnvVar {
+ public:
+  ScopedEnvVar(const char* name, const char* value) : name_(name) {
+    if (const char* old = std::getenv(name)) {
+      had_old_ = true;
+      old_ = old;
+    }
+    if (value)
+      ::setenv(name, value, 1);
+    else
+      ::unsetenv(name);
+  }
+  ~ScopedEnvVar() {
+    if (had_old_)
+      ::setenv(name_.c_str(), old_.c_str(), 1);
+    else
+      ::unsetenv(name_.c_str());
+  }
+
+ private:
+  std::string name_;
+  bool had_old_ = false;
+  std::string old_;
+};
+
+uint64_t SnapshotCounter(dfkv_client_t client, const char* metric) {
+  const uint64_t needed = dfkv_stats_snapshot(client, nullptr, 0);
+  EXPECT_GT(needed, 0u);
+  std::string text(static_cast<size_t>(needed) + 256, '\0');
+  const uint64_t written =
+      dfkv_stats_snapshot(client, &text[0], text.size());
+  EXPECT_EQ(written, needed);
+  text.resize(static_cast<size_t>(written));
+  const std::string needle = std::string("\n") + metric + " ";
+  const size_t pos = text.find(needle);
+  EXPECT_NE(pos, std::string::npos) << metric << "\n" << text;
+  if (pos == std::string::npos) return 0;
+  return std::stoull(text.substr(pos + needle.size()));
+}
+
+}  // namespace
+
+TEST_F(KVClientTest, ZeroCapacityReadsReportLengthMismatchWithoutCoolingOrBackoff) {
+  ScopedEnvVar rdma("DFKV_RDMA", "0");
+  ScopedEnvVar dedup("DFKV_CLIENT_NODE_DEDUP", "0");
+  ScopedEnvVar min_conns("DFKV_TCP_POOL_MIN_CONNS", "1");
+  ScopedEnvVar max_conns("DFKV_TCP_POOL_MAX_CONNS", "1");
+  ScopedEnvVar probe("DFKV_PROBE_INTERVAL_MS", "0");
+  ScopedEnvVar retries("DFKV_GET_MISS_RETRIES", "0");
+
+  nodes_.push_back(StartNode("zero_cap_tcp"));
+  const std::string members = "n=" + nodes_[0]->addr;
+  const std::string ns = SelfHdr();
+  dfkv_client_options_v2 opt{};
+  opt.struct_size = sizeof(opt);
+  opt.abi_version = DFKV_CLIENT_ABI_VERSION_V2;
+  opt.members = members.c_str();
+  opt.key_namespace = ns.data();
+  opt.key_namespace_len = ns.size();
+  opt.batch_concurrency = 1;
+
+  const std::string present_key = "present_4k";
+  const std::string missing_key = "missing_4k";
+  const std::string value(4096, 'V');
+  const std::string sentinel(4096, '?');
+
+  static constexpr const char* kErrorMetrics[] = {
+      "dfkv_transport_pool_retirements_total{reason=\"error\"}",
+      "dfkv_transport_pool_backoff_events_total",
+      "dfkv_transport_pool_backoff_suppressed_total",
+      "dfkv_client_io_errors_total",
+      "dfkv_client_peer_marked_bad_total",
+  };
+  auto capture_metrics = [&](dfkv_client_t c) {
+    std::array<uint64_t, 5> out{};
+    for (size_t i = 0; i < out.size(); ++i)
+      out[i] = SnapshotCounter(c, kErrorMetrics[i]);
+    return out;
+  };
+
+  for (bool cold : {false, true}) {
+    SCOPED_TRACE(cold ? "cold" : "warm");
+    dfkv_client_t c = dfkv_open_v2(&opt);
+    ASSERT_NE(c, nullptr);
+    const void* kptr = present_key.data();
+    const uint64_t klen = present_key.size();
+
+    auto read_auto_one = [&](uint64_t cap, std::string* buf_out = nullptr) {
+      std::string buf = sentinel;
+      void* p = buf.data();
+      int hit = -1;
+      uint64_t len = 9999;
+      uint8_t st = 255;
+      EXPECT_EQ(dfkv_batch_get_auto_st(c, &kptr, &klen, &p, &cap, 1, &hit,
+                                       &len, &st),
+                0);
+      EXPECT_EQ(hit, st == DFKV_ST_OK ? 1 : 0);
+      if (hit) {
+        EXPECT_EQ(len, value.size());
+      } else {
+        EXPECT_EQ(len, 0u);
+      }
+      if (cap == 0) {
+        EXPECT_EQ(buf, sentinel);
+      }
+      if (buf_out) *buf_out = std::move(buf);
+      return st;
+    };
+
+    if (!cold) {
+      ASSERT_EQ(
+          dfkv_put(c, present_key.data(), present_key.size(), value.data(),
+                   value.size()),
+          0);
+      std::string warm_buf;
+      ASSERT_EQ(read_auto_one(value.size(), &warm_buf), DFKV_ST_OK);
+      EXPECT_EQ(warm_buf, value);
+    }
+
+    const auto before = capture_metrics(c);
+    const size_t accepts_before = nodes_[0]->srv->AcceptCount();
+
+    EXPECT_EQ(read_auto_one(0), DFKV_ST_LENGTH_MISMATCH);
+    std::string next_buf;
+    EXPECT_EQ(read_auto_one(value.size(), &next_buf), DFKV_ST_OK);
+    EXPECT_EQ(next_buf, value);
+
+    EXPECT_EQ(capture_metrics(c), before);
+    EXPECT_EQ(nodes_[0]->srv->AcceptCount(),
+              accepts_before + (cold ? 1u : 0u));
+
+    if (!cold) {
+      // Scalar calls with zero capacity and valid or null pointers.
+      std::string scalar_buf = sentinel;
+      uint64_t out_len = 777;
+      EXPECT_EQ(dfkv_get(c, present_key.data(), present_key.size(),
+                         scalar_buf.data(), 0),
+                0);
+      EXPECT_EQ(dfkv_get(c, present_key.data(), present_key.size(), nullptr,
+                         0),
+                0);
+      EXPECT_EQ(dfkv_get_auto(c, present_key.data(), present_key.size(),
+                              scalar_buf.data(), 0, &out_len),
+                0);
+      EXPECT_EQ(out_len, 0u);
+      out_len = 777;
+      EXPECT_EQ(dfkv_get_auto(c, present_key.data(), present_key.size(),
+                              nullptr, 0, &out_len),
+                0);
+      EXPECT_EQ(out_len, 0u);
+      EXPECT_EQ(scalar_buf, sentinel);
+
+      // Mixed batch: [existing cap=0, missing cap=0, existing cap=4096, null cap=16].
+      std::string b0 = sentinel, b1 = sentinel, b2 = sentinel;
+      const void* bkeys[4] = {present_key.data(), missing_key.data(),
+                              present_key.data(), present_key.data()};
+      const uint64_t bklens[4] = {present_key.size(), missing_key.size(),
+                                  present_key.size(), present_key.size()};
+      void* bptrs[4] = {b0.data(), b1.data(), b2.data(), nullptr};
+      const uint64_t bcaps[4] = {0, 0, value.size(), 16};
+      int bhit[4] = {9, 9, 9, 9};
+      uint64_t blen[4] = {9, 9, 9, 9};
+      uint8_t bst[4] = {99, 99, 99, 99};
+
+      ASSERT_EQ(dfkv_batch_get_auto_st(c, bkeys, bklens, bptrs, bcaps, 4,
+                                       bhit, blen, bst),
+                0);
+      EXPECT_EQ(
+          (std::vector<uint8_t>(bst, bst + 4)),
+          (std::vector<uint8_t>{DFKV_ST_LENGTH_MISMATCH, DFKV_ST_NOT_FOUND,
+                                DFKV_ST_OK, DFKV_ST_BAD_ARGUMENT}));
+      EXPECT_EQ((std::vector<int>(bhit, bhit + 4)),
+                (std::vector<int>{0, 0, 1, 0}));
+      EXPECT_EQ((std::vector<uint64_t>(blen, blen + 4)),
+                (std::vector<uint64_t>{0, 0, value.size(), 0}));
+      EXPECT_EQ(b0, sentinel);
+      EXPECT_EQ(b1, sentinel);
+      EXPECT_EQ(b2, value);
+
+      std::fill(b2.begin(), b2.end(), '?');
+      std::fill(std::begin(bhit), std::end(bhit), 9);
+      std::fill(std::begin(bst), std::end(bst), 99);
+      ASSERT_EQ(
+          dfkv_batch_get_st(c, bkeys, bklens, bptrs, bcaps, 4, bhit, bst), 0);
+      EXPECT_EQ(
+          (std::vector<uint8_t>(bst, bst + 4)),
+          (std::vector<uint8_t>{DFKV_ST_LENGTH_MISMATCH, DFKV_ST_NOT_FOUND,
+                                DFKV_ST_OK, DFKV_ST_BAD_ARGUMENT}));
+      EXPECT_EQ((std::vector<int>(bhit, bhit + 4)),
+                (std::vector<int>{0, 0, 1, 0}));
+      EXPECT_EQ(b2, value);
+
+      std::fill(b2.begin(), b2.end(), '?');
+      int plain_hit[4] = {9, 9, 9, 9};
+      ASSERT_EQ(
+          dfkv_batch_get(c, bkeys, bklens, bptrs, bcaps, 4, plain_hit), 0);
+      EXPECT_EQ((std::vector<int>(plain_hit, plain_hit + 4)),
+                (std::vector<int>{0, 0, 1, 0}));
+      EXPECT_EQ(b2, value);
+
+      std::fill(b2.begin(), b2.end(), '?');
+      std::fill(std::begin(plain_hit), std::end(plain_hit), 9);
+      std::fill(std::begin(blen), std::end(blen), 9);
+      ASSERT_EQ(dfkv_batch_get_auto(c, bkeys, bklens, bptrs, bcaps, 4,
+                                    plain_hit, blen),
+                0);
+      EXPECT_EQ((std::vector<int>(plain_hit, plain_hit + 4)),
+                (std::vector<int>{0, 0, 1, 0}));
+      EXPECT_EQ((std::vector<uint64_t>(blen, blen + 4)),
+                (std::vector<uint64_t>{0, 0, value.size(), 0}));
+      EXPECT_EQ(b2, value);
+
+      // Scatter-gather: empty segment list, 1 zero segment, 2 zero segments,
+      // missing key with zero segments, and {0, 0, 4096}.
+      std::string sg_sentinel = sentinel;
+      std::string sg_good = sentinel;
+      void* seg1[1] = {sg_sentinel.data()};
+      const uint64_t cap1[1] = {0};
+      void* seg2[2] = {sg_sentinel.data(), sg_sentinel.data()};
+      const uint64_t cap2[2] = {0, 0};
+      void* seg3[3] = {sg_sentinel.data(), nullptr, sg_good.data()};
+      const uint64_t cap3[3] = {0, 0, value.size()};
+      const void* sg_keys[5] = {present_key.data(), present_key.data(),
+                                present_key.data(), missing_key.data(),
+                                present_key.data()};
+      const uint64_t sg_klens[5] = {present_key.size(), present_key.size(),
+                                    present_key.size(), missing_key.size(),
+                                    present_key.size()};
+      void** sg_dsts[5] = {nullptr, seg1, seg2, seg1, seg3};
+      const uint64_t* sg_caps[5] = {nullptr, cap1, cap2, cap1, cap3};
+      const int sg_counts[5] = {0, 1, 2, 1, 3};
+      int sg_hit[5] = {9, 9, 9, 9, 9};
+      uint64_t sg_len[5] = {9, 9, 9, 9, 9};
+      uint8_t sg_st[5] = {99, 99, 99, 99, 99};
+      ASSERT_EQ(dfkv_batch_get_auto_sg_st(c, sg_keys, sg_klens, sg_dsts,
+                                          sg_caps, sg_counts, 5, sg_hit,
+                                          sg_len, sg_st),
+                0);
+      EXPECT_EQ(
+          (std::vector<uint8_t>(sg_st, sg_st + 5)),
+          (std::vector<uint8_t>{DFKV_ST_LENGTH_MISMATCH,
+                                DFKV_ST_LENGTH_MISMATCH,
+                                DFKV_ST_LENGTH_MISMATCH, DFKV_ST_NOT_FOUND,
+                                DFKV_ST_OK}));
+      EXPECT_EQ((std::vector<int>(sg_hit, sg_hit + 5)),
+                (std::vector<int>{0, 0, 0, 0, 1}));
+      EXPECT_EQ((std::vector<uint64_t>(sg_len, sg_len + 5)),
+                (std::vector<uint64_t>{0, 0, 0, 0, value.size()}));
+      EXPECT_EQ(sg_sentinel, sentinel);
+      EXPECT_EQ(sg_good, value);
+
+      EXPECT_EQ(capture_metrics(c), before);
+      EXPECT_EQ(nodes_[0]->srv->AcceptCount(), accepts_before);
+    }
+
+    dfkv_close(c);
+  }
 }

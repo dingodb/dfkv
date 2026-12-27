@@ -564,3 +564,113 @@ TEST(ConnectionPool, FailedDialEntersBackoffAndSuppressesImmediateRetry) {
       MetricValue(metrics, "dfkv_transport_pool_backoff_suppressed_total"),
       2u);
 }
+
+TEST(ConnectionPool, ZeroCapacityReadsKeepPooledConnectionHealthy) {
+  auto n = Start("zero_capacity");
+  EndpointPoolOptions options;
+  options.min_connections = 1;
+  options.max_connections = 1;
+  TcpTransport t(options);
+
+  const BlockKey present = ToBlockKey("test/model", "present");
+  const BlockKey missing = ToBlockKey("test/model", "missing");
+  const std::string value(4096, 'V');
+  ASSERT_EQ(t.Cache(n->addr, present, value.data(), value.size()), Status::kOk);
+
+  std::string warm(value.size(), '\0');
+  std::vector<uint64_t> value_lens;
+  ASSERT_EQ(
+      t.RangeInto(n->addr, {present}, {RangeDst{warm.data(), warm.size()}},
+                  &value_lens),
+      std::vector<Status>{Status::kOk});
+  EXPECT_EQ(warm, value);
+  EXPECT_EQ(value_lens, std::vector<uint64_t>{value.size()});
+  const size_t accepts = n->srv->AcceptCount();
+  ASSERT_EQ(accepts, 1u);
+
+  const std::string sentinel(value.size(), '?');
+  std::string buf = sentinel;
+  EXPECT_EQ(
+      t.RangeInto(
+          n->addr, {present, present, present, present, missing},
+          {RangeDst{buf.data(), 0},
+           RangeDst{buf.data(), 0, DestinationMemoryKind::kHost,
+                    /*exact=*/true},
+           RangeDst{nullptr, 0},
+           RangeDst{buf.data(), 0, DestinationMemoryKind::kDevice},
+           RangeDst{buf.data(), 0}},
+          &value_lens),
+      (std::vector<Status>{Status::kOk, Status::kOk, Status::kOk, Status::kOk,
+                           Status::kNotFound}));
+  EXPECT_EQ(value_lens,
+            (std::vector<uint64_t>{value.size(), value.size(), value.size(),
+                                   value.size(), 0u}));
+  EXPECT_EQ(buf, sentinel);
+
+  // Scatter-gather zero total capacity and leading zero-length segments.
+  std::string sg_out(value.size(), '!');
+  std::vector<size_t> sg_lens;
+  const std::vector<RangeDstMulti> sg_dsts{
+      RangeDstMulti{{}},
+      RangeDstMulti{{RangeDstSegment{buf.data(), 0}}},
+      RangeDstMulti{{RangeDstSegment{buf.data(), 0},
+                     RangeDstSegment{buf.data(), 0}}},
+      RangeDstMulti{{RangeDstSegment{buf.data(), 0},
+                     RangeDstSegment{nullptr, 0},
+                     RangeDstSegment{sg_out.data(), sg_out.size()}}},
+  };
+  EXPECT_EQ(
+      t.RangeIntoMulti(n->addr, {present, present, present, present}, sg_dsts,
+                       &sg_lens),
+      (std::vector<Status>{Status::kInvalid, Status::kInvalid,
+                           Status::kInvalid, Status::kOk}));
+  EXPECT_EQ(sg_lens, (std::vector<size_t>{value.size(), value.size(),
+                                          value.size(), value.size()}));
+  EXPECT_EQ(buf, sentinel);
+  EXPECT_EQ(sg_out, value);
+
+  // A failing non-empty device publication must not clobber zero-capacity
+  // items in the same staged batch.
+  std::string bad_device(value.size(), '!');
+  std::string host_out(value.size(), '!');
+  EXPECT_EQ(
+      t.RangeInto(
+          n->addr, {present, present, present, present},
+          {RangeDst{bad_device.data(), bad_device.size(),
+                    DestinationMemoryKind::kDevice},
+           RangeDst{buf.data(), 0, DestinationMemoryKind::kDevice},
+           RangeDst{buf.data(), 0, DestinationMemoryKind::kHost},
+           RangeDst{host_out.data(), host_out.size(),
+                    DestinationMemoryKind::kHost}},
+          &value_lens),
+      (std::vector<Status>{Status::kInvalid, Status::kOk, Status::kOk,
+                           Status::kOk}));
+  EXPECT_EQ(value_lens,
+            (std::vector<uint64_t>{0u, value.size(), value.size(),
+                                   value.size()}));
+  EXPECT_EQ(buf, sentinel);
+  EXPECT_EQ(host_out, value);
+
+  // Immediate full-capacity read reuses the same healthy socket without wait.
+  std::string next(value.size(), '\0');
+  EXPECT_EQ(
+      t.RangeInto(n->addr, {present}, {RangeDst{next.data(), next.size()}},
+                  &value_lens),
+      std::vector<Status>{Status::kOk});
+  EXPECT_EQ(next, value);
+  EXPECT_EQ(n->srv->AcceptCount(), accepts);
+
+  const std::string metrics = t.MetricsText();
+  EXPECT_EQ(MetricValue(metrics, "dfkv_transport_pool_connections"), 1u);
+  EXPECT_EQ(MetricValue(
+                metrics,
+                "dfkv_transport_pool_retirements_total{reason=\"error\"}"),
+            0u);
+  EXPECT_EQ(MetricValue(metrics, "dfkv_transport_pool_backoff_events_total"),
+            0u);
+  EXPECT_EQ(
+      MetricValue(metrics, "dfkv_transport_pool_backoff_suppressed_total"),
+      0u);
+  n->srv->Stop();
+  fs::remove_all(n->dir);
+}

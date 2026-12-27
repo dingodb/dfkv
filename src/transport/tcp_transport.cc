@@ -378,7 +378,7 @@ std::vector<Status> TcpTransport::RangeInto(
   if (value_lens) value_lens->assign(keys.size(), 0);
   const bool has_device =
       std::any_of(dsts.begin(), dsts.end(), [](const RangeDst& dst) {
-        return dst.memory_kind == DestinationMemoryKind::kDevice;
+        return dst.memory_kind == DestinationMemoryKind::kDevice && dst.n != 0;
       });
   if (has_device)
     return Transport::RangeInto(node, keys, dsts, value_lens);
@@ -390,11 +390,16 @@ std::vector<Status> TcpTransport::RangeInto(
       continue;
     }
     uint64_t stored = 0;
-    statuses.push_back(RoundTripInto(node, keys[i], 0, dsts[i].n,
-                                     dsts[i].payload, dsts[i].n, &stored,
-                                     dsts[i].exact));
+    // A zero-capacity destination must not issue a read-to-end Range.
+    const auto& dst = dsts[i];
+    const Status st =
+        dst.n == 0
+            ? Lookup(node, keys[i], &stored)
+            : RoundTripInto(node, keys[i], 0, dst.n, dst.payload, dst.n,
+                            &stored, dst.exact);
+    statuses.push_back(st);
     // A refusal's length is not a stored length (see Transport::RangeInto).
-    if (value_lens && statuses.back() == Status::kOk)
+    if (value_lens && st == Status::kOk)
       (*value_lens)[i] = stored;
   }
   return statuses;
