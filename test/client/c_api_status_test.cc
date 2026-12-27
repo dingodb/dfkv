@@ -75,7 +75,8 @@ class ScriptedTransport final : public dfkv::Transport {
         if (value_lens) (*value_lens)[i] = value.size();
         continue;
       }
-      std::memcpy(dsts[i].payload, value.data(), value.size());
+      if (!value.empty())
+        std::memcpy(dsts[i].payload, value.data(), value.size());
       if (value_lens) (*value_lens)[i] = value.size();
     }
     return out;
@@ -274,6 +275,33 @@ TEST_P(CApiStatus, AnEmptyKeyIsABadArgumentForReadsAsForPuts) {
             std::vector<bool>{false});
   EXPECT_EQ(status, std::vector<dfkv::ItemStatus>{
                         dfkv::ItemStatus::kBadArgument});
+}
+
+TEST_P(CApiStatus, ZeroCapacityReadsDistinguishPresentMissingRefusedAndIOError) {
+  ScriptedTransport transport(GetParam());
+  transport.Read("present", dfkv::Status::kOk, std::string(4096, 'p'));
+  transport.Read("refused", dfkv::Status::kInvalid);
+  transport.Read("io_err", dfkv::Status::kIOError);
+  dfkv_client_t client = Client(&transport);
+
+  const Keys keys({"present", "missing", "refused", "io_err"});
+  char guard[16] = {};
+  std::vector<void*> ptrs{guard, guard, nullptr, guard};
+  std::vector<uint64_t> caps{0, 0, 0, 0};
+  std::vector<int> hit(keys.names.size(), 9);
+  std::vector<uint64_t> lens(keys.names.size(), 77);
+  std::vector<uint8_t> status(keys.names.size(), 99);
+
+  ASSERT_EQ(dfkv_batch_get_auto_st(client, keys.ptrs.data(), keys.lens.data(),
+                                   ptrs.data(), caps.data(), keys.n(),
+                                   hit.data(), lens.data(), status.data()),
+            0);
+  EXPECT_EQ(hit, (std::vector<int>{0, 0, 0, 0}));
+  EXPECT_EQ(lens, (std::vector<uint64_t>{0, 0, 0, 0}));
+  EXPECT_EQ(status, (std::vector<uint8_t>{
+                        DFKV_ST_LENGTH_MISMATCH, DFKV_ST_NOT_FOUND,
+                        DFKV_ST_INVALID, DFKV_ST_IO_ERROR}));
+  dfkv_close(client);
 }
 
 INSTANTIATE_TEST_SUITE_P(Paths, CApiStatus, ::testing::Values(false, true),

@@ -146,3 +146,42 @@ TEST_F(GetAutoTest, BatchMixedFullAndPartial) {
   EXPECT_FALSE(mhit[0]);
   EXPECT_EQ(mlens[0], 0u);
 }
+
+TEST_F(GetAutoTest, ZeroCapacityLeavesDestinationUntouchedAndPreservesNextRead) {
+  nodes_.push_back(StartNode("zero_auto"));
+  KVClient c({{"a", nodes_[0]->addr}}, KeyNamespace());
+  const std::string value(4096, 'Z');
+  ASSERT_TRUE(c.Put("k_zero", value.data(), value.size()));
+
+  const std::string sentinel(4096, '?');
+  std::string buf = sentinel;
+  size_t got = 777;
+  EXPECT_FALSE(c.GetAuto("k_zero", &buf[0], 0, &got));
+  EXPECT_EQ(got, 0u);
+  EXPECT_EQ(buf, sentinel);
+
+  got = 777;
+  EXPECT_FALSE(c.GetAuto("k_zero", nullptr, 0, &got));
+  EXPECT_EQ(got, 0u);
+
+  std::string str_out = "unchanged";
+  EXPECT_FALSE(c.GetAuto("k_zero", &str_out, 0));
+  EXPECT_TRUE(str_out.empty());
+
+  std::string full_buf = sentinel;
+  std::vector<size_t> lens;
+  std::vector<ItemStatus> st;
+  const std::vector<KvGetItem> batch{
+      {"k_zero", &buf[0], 0, {}},
+      {"k_absent", &buf[0], 0, {}},
+      {"k_zero", &full_buf[0], value.size(), {}},
+  };
+  EXPECT_EQ(c.BatchGetAuto(batch, &lens, &st),
+            (std::vector<bool>{false, false, true}));
+  EXPECT_EQ(lens, (std::vector<size_t>{0u, 0u, value.size()}));
+  EXPECT_EQ(st, (std::vector<ItemStatus>{ItemStatus::kLengthMismatch,
+                                         ItemStatus::kNotFound,
+                                         ItemStatus::kOk}));
+  EXPECT_EQ(buf, sentinel);
+  EXPECT_EQ(full_buf, value);
+}

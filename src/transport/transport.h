@@ -367,14 +367,20 @@ class Transport {
     std::vector<Status> r(keys.size(), Status::kInvalid);
     const bool has_device =
         std::any_of(dsts.begin(), dsts.end(), [](const RangeDst& dst) {
-          return dst.memory_kind == DestinationMemoryKind::kDevice;
+          return dst.memory_kind == DestinationMemoryKind::kDevice &&
+                 dst.n != 0;
         });
+    // The default host path and staged device path share this decision.
+    auto read_item = [&](size_t i, std::string* raw, uint64_t* stored) {
+      if (dsts[i].n == 0) return Lookup(node, keys[i], stored);
+      return Range(node, keys[i], 0, dsts[i].n, raw, stored);
+    };
     if (!has_device) {
       for (size_t i = 0; i < keys.size(); ++i) {
         if (!ValidBuffer(dsts[i].payload, dsts[i].n)) continue;
         std::string raw;
         uint64_t stored = 0;
-        Status st = Range(node, keys[i], 0, dsts[i].n, &raw, &stored);
+        Status st = read_item(i, &raw, &stored);
         r[i] = st;
         if (st != Status::kOk) continue;
         if (value_lens) (*value_lens)[i] = stored;
@@ -392,8 +398,7 @@ class Transport {
     for (size_t i = 0; i < keys.size(); ++i) {
       if (!ValidBuffer(dsts[i].payload, dsts[i].n)) continue;
       uint64_t stored = 0;
-      Status st =
-          Range(node, keys[i], 0, dsts[i].n, &raw_values[i], &stored);
+      Status st = read_item(i, &raw_values[i], &stored);
       r[i] = st;
       if (st != Status::kOk) continue;
       if (value_lens) (*value_lens)[i] = stored;
@@ -412,7 +417,7 @@ class Transport {
     }
     if (!publisher.Finish()) {
       for (size_t i = 0; i < dsts.size(); ++i)
-        if (r[i] == Status::kOk &&
+        if (r[i] == Status::kOk && dsts[i].n != 0 &&
             dsts[i].memory_kind == DestinationMemoryKind::kDevice) {
           r[i] = Status::kInvalid;
           if (value_lens) (*value_lens)[i] = 0;
