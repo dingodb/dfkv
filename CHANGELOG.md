@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+## 2.58.0 — 2027-01-01
+
+- TCP transport (fix): use authoritative `Lookup()` metadata for zero-capacity
+  `RangeInto` destinations instead of encoding a full-object read, preserving
+  explicit `Range(length=0)` semantics and returning length-mismatch outcomes
+  without retiring healthy pooled connections.
+- Client drain routing (fix): restrict scalar and batch GET/EXIST drain
+  fallback and read-back planning to complete not-found replies from the
+  current write-ring owner, preventing stale drainer data from masking length,
+  protocol, I/O, cooldown, or substitute-owner failures.
+
 ## 2.57.3 — 2026-12-27
 
 - vLLM connector (fix): apply the `parallel_config.rank` DCP group membership
